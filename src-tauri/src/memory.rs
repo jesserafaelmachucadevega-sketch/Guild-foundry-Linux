@@ -531,16 +531,19 @@ fn memory_search_blocking(
     let mut semantic: HashMap<String, f32> = HashMap::new();
     if let Some(model_path) = embedding_model_path(&app) {
         if let Ok(qv) = crate::gguf::embed_text(&app, &model_path.to_string_lossy(), &query) {
+            let model_str = model_path.to_string_lossy().to_string();
             let mut estmt = conn
                 .prepare(
                     "SELECT key, vec FROM memory_embeddings
-                     WHERE scope = ?1 AND provider_id = ?2 AND model_id = ?3 AND version = ?4",
+                     WHERE scope = ?1 AND provider_id = ?2 AND model_id = ?3 AND version = ?4
+                       AND model_path = ?5",
                 )
                 .map_err(|e| e.to_string())?;
             let vrows = estmt
-                .query_map(params![scope, provider_id, model_name, version], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })
+                .query_map(
+                    params![scope, provider_id, model_name, version, model_str.as_str()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                )
                 .map_err(|e| e.to_string())?;
             for row in vrows {
                 let (k, blob) = row.map_err(|e| e.to_string())?;
@@ -636,7 +639,13 @@ fn has_negation(s: &str) -> bool {
 /// Async consolidation pass: exact-dup removal, stale pruning,
 /// contradiction flagging, importance rescoring.
 #[tauri::command]
-pub fn memory_consolidate(app: tauri::AppHandle) -> Result<ConsolidationReport, String> {
+pub async fn memory_consolidate(app: tauri::AppHandle) -> Result<ConsolidationReport, String> {
+    tauri::async_runtime::spawn_blocking(move || memory_consolidate_blocking(app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn memory_consolidate_blocking(app: tauri::AppHandle) -> Result<ConsolidationReport, String> {
     let conn = open_db(&app)?;
     let mut report = ConsolidationReport {
         deduped: 0,
@@ -645,6 +654,8 @@ pub fn memory_consolidate(app: tauri::AppHandle) -> Result<ConsolidationReport, 
         rescored: 0,
     };
     let now = chrono::Utc::now();
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
 
     // --- 1. Exact duplicates: same normalized value within the same
     // --- isolation domain (scope+provider+model), different keys.
@@ -674,12 +685,13 @@ pub fn memory_consolidate(app: tauri::AppHandle) -> Result<ConsolidationReport, 
 
     let mut seen: HashMap<String, i64> = HashMap::new();
     let mut dup_rowids: Vec<i64> = Vec::new();
-    for (rowid, scope, provider_id, model_id, _version, _key, value, _created) in &rows {
+    for (rowid, scope, provider_id, model_id, version, _key, value, _created) in &rows {
         let fingerprint = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             scope,
             provider_id,
             model_id,
+            version,
             value.trim().to_lowercase()
         );
         match seen.entry(fingerprint) {
@@ -769,6 +781,7 @@ pub fn memory_consolidate(app: tauri::AppHandle) -> Result<ConsolidationReport, 
         );
         report.rescored += 1;
     }
+    conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
     Ok(report)
 }
 

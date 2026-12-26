@@ -145,7 +145,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 &["project_root", "target"],
             ),
             risk: RiskLevel::Moderate,
-            domain: "build".into(),
+            domain: "filesystem".into(),
             ready: true, // Phase 8 (crate::build)
         },
         ToolDef {
@@ -159,7 +159,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 &["project_root"],
             ),
             risk: RiskLevel::Moderate,
-            domain: "build".into(),
+            domain: "filesystem".into(),
             ready: true, // Phase 8 (crate::build)
         },
         ToolDef {
@@ -308,7 +308,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 &["query"],
             ),
             risk: RiskLevel::Moderate, // spends search credits; permission gate applies
-            domain: "web".into(),
+            domain: "external_apis".into(),
             ready: true, // Phase 15 (crate::integrations)
         },
         ToolDef {
@@ -323,7 +323,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 &["query"],
             ),
             risk: RiskLevel::Moderate, // spends search credits; permission gate applies
-            domain: "web".into(),
+            domain: "external_apis".into(),
             ready: true, // Phase 15 (crate::integrations)
         },
         ToolDef {
@@ -332,7 +332,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 .into(),
             schema: schema(serde_json::json!({}), &[]),
             risk: RiskLevel::Low,
-            domain: "web".into(),
+            domain: "external_apis".into(),
             ready: true, // Phase 15 (crate::integrations)
         },
         ToolDef {
@@ -341,7 +341,7 @@ fn tool_registry() -> Vec<ToolDef> {
                 .into(),
             schema: schema(serde_json::json!({}), &[]),
             risk: RiskLevel::Low,
-            domain: "web".into(),
+            domain: "external_apis".into(),
             ready: true, // Phase 15 (crate::integrations)
         },
         // Cloud storage tools
@@ -1199,14 +1199,12 @@ fn ad_read_file(root: &str, rel: &str) -> Result<String, String> {
 
 #[allow(dead_code)]
 fn ad_write_file(root: &str, rel: &str, content: &str) -> Result<(), String> {
-    crate::workspace::write_file(std::path::Path::new(root), rel, content)
+    crate::workspace::write_file_audited(std::path::Path::new(root), rel, content)
 }
 
 #[allow(dead_code)]
 fn ad_create_file(root: &str, rel: &str, content: &str) -> Result<(), String> {
-    let p = std::path::Path::new(root);
-    crate::workspace::create_entry(p, rel, false)?;
-    crate::workspace::write_file(p, rel, content)
+    crate::workspace::create_file_audited(std::path::Path::new(root), rel, content)
 }
 
 #[allow(dead_code)]
@@ -1334,6 +1332,13 @@ pub struct CapabilityManifest {
     pub needs_setup: Vec<String>,
 }
 
+fn tool_disabled(app: &tauri::AppHandle, tool: &str) -> bool {
+    matches!(
+        crate::settings::settings_get(app.clone(), format!("tools.enabled.{}", tool)),
+        Ok(Some(serde_json::Value::Bool(false)))
+    )
+}
+
 /// Build the per-session capability manifest for `session_id`:
 /// - `restricted`: permission mode is deny
 /// - `requires_approval`: permission mode is ask_* (or nothing configured)
@@ -1346,6 +1351,10 @@ pub fn tool_handshake(app: tauri::AppHandle, session_id: String) -> Result<Hands
     for def in tool_registry() {
         if !def.ready {
             manifest.unavailable.push(def.name.clone());
+            continue;
+        }
+        if tool_disabled(&app, &def.name) {
+            manifest.restricted.push(def.name.clone());
             continue;
         }
         if setup_hint(&app, &def.name).is_some() {
@@ -1460,6 +1469,21 @@ fn tool_execute_blocking(
         }
     };
 
+    // 1b. User toggle from the Tools panel (persisted setting).
+    if tool_disabled(&app, &tool) {
+        let r = ToolResult::gate(
+            &tool,
+            "disabled",
+            &format!("tool '{}' is disabled in the Tools panel", tool),
+            false,
+            false,
+        );
+        if let Ok(conn) = open_conn(&app) {
+            log_execution(&conn, &tool, &agent_id, &session_id, 0, false, Some("tool disabled"));
+        }
+        return Ok(r);
+    }
+
     // 2. Permission check FIRST (spec sections 41, 9; Phase 5 gates).
     let decision = match perm_check(&app, &agent_id, &tool) {
         Err(e) => {
@@ -1539,36 +1563,41 @@ fn tool_execute_blocking(
     let args: HashMap<String, serde_json::Value> =
         serde_json::from_str(&args_json).unwrap_or_default();
 
-    // 5. Dispatch. `user.ask` is the interaction gate: it never blocks Rust;
-    //    the frontend renders an inline prompt and resumes the loop.
-    let exec: Result<serde_json::Value, String> = match tool.as_str() {
-        "user.ask" => {
-            let question = arg_str(&args, "question")?;
-            let options = args
-                .get("options")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let r = ToolResult {
-                ok: false,
-                output: serde_json::json!({ "question": question, "options": options }),
-                error: Some("user input required".to_string()),
-                duration_ms: started.elapsed().as_millis() as u64,
-                needs_approval: false,
-                needs_user: true,
-                tool: tool.clone(),
-                code: "needs_user".to_string(),
-                executed_at: chrono::Utc::now().to_rfc3339(),
-            };
-            if let Ok(conn) = open_conn(&app) {
-                log_execution(&conn, &tool, &agent_id, &session_id, r.duration_ms, false, r.error.as_deref());
-            }
-            return Ok(r);
+    // 5a. `user.ask` is the interaction gate: it never blocks Rust; the
+    //     frontend renders an inline prompt and resumes the loop.
+    if tool == "user.ask" {
+        let question = arg_str(&args, "question")?;
+        let options = args
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let r = ToolResult {
+            ok: false,
+            output: serde_json::json!({ "question": question, "options": options }),
+            error: Some("user input required".to_string()),
+            duration_ms: started.elapsed().as_millis() as u64,
+            needs_approval: false,
+            needs_user: true,
+            tool: tool.clone(),
+            code: "needs_user".to_string(),
+            executed_at: chrono::Utc::now().to_rfc3339(),
+        };
+        if let Ok(conn) = open_conn(&app) {
+            log_execution(&conn, &tool, &agent_id, &session_id, r.duration_ms, false, r.error.as_deref());
         }
+        return Ok(r);
+    }
+
+    // 5b. Dispatch. Invalid arguments are returned to the model as a logged
+    //     ToolResult (bad_args) instead of aborting the IPC call — otherwise
+    //     the model never sees its mistake and the execution is not audited.
+    let exec: Result<serde_json::Value, String> = (|| -> Result<serde_json::Value, String> {
+    match tool.as_str() {
         "project.read" => {
             let root = arg_str(&args, "project_root")?;
             let rel = arg_str(&args, "path")?;
@@ -1915,7 +1944,8 @@ fn tool_execute_blocking(
             result.map(|r| serde_json::to_value(r).unwrap_or(serde_json::json!({ "error": "failed to serialize result" })))
         },
         _ => Err(format!("tool '{}' has no dispatcher", tool)),
-    };
+    }
+    })();
 
     // 6. Log every execution, then return the result to the loop.
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1931,17 +1961,25 @@ fn tool_execute_blocking(
             code: "ok".to_string(),
             executed_at: chrono::Utc::now().to_rfc3339(),
         },
-        Err(e) => ToolResult {
-            ok: false,
-            output: serde_json::Value::Null,
-            error: Some(e.clone()),
-            duration_ms,
-            needs_approval: false,
-            needs_user: false,
-            tool: tool.clone(),
-            code: "exec_error".to_string(),
-            executed_at: chrono::Utc::now().to_rfc3339(),
-        },
+        Err(e) => {
+            let bad_args = e.starts_with("missing or invalid")
+                || e.starts_with("path is required")
+                || e.starts_with("project_root is required")
+                || e.starts_with("project_root must be")
+                || e.starts_with("path must be")
+                || e.starts_with("cwd must be");
+            ToolResult {
+                ok: false,
+                output: serde_json::Value::Null,
+                error: Some(e.clone()),
+                duration_ms,
+                needs_approval: false,
+                needs_user: false,
+                tool: tool.clone(),
+                code: if bad_args { "bad_args".to_string() } else { "exec_error".to_string() },
+                executed_at: chrono::Utc::now().to_rfc3339(),
+            }
+        }
     };
     // One-shot permission grants are consumed by their first success.
     if result.ok {

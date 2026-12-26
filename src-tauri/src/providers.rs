@@ -307,6 +307,7 @@ pub(crate) fn openrouter_provider_key(app: &tauri::AppHandle) -> Option<String> 
 pub(crate) fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let conn =
         Connection::open(crate::secrets::db_path(app)?).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     ensure_provider_columns(&conn).map_err(|e| e.to_string())?;
     Ok(conn)
 }

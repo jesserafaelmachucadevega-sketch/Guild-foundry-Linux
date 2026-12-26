@@ -337,7 +337,6 @@ fn strip_rtf(input: &str) -> String {
                     // Ignorable destination — skip its group body.
                     skip_group_depth = skip_group_depth.saturating_add(1);
                     let mut depth = 1i32;
-                    let mut pending = 0i32;
                     for ch in chars.by_ref() {
                         if ch == '{' {
                             depth += 1;
@@ -347,8 +346,6 @@ fn strip_rtf(input: &str) -> String {
                                 break;
                             }
                         }
-                        pending += 1;
-                        let _ = pending;
                     }
                 }
                 Some('\\') => out.push('\\'),

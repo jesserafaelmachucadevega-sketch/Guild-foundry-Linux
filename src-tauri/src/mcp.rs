@@ -65,7 +65,7 @@ const SSE_IDLE_DEADLINE: Duration = Duration::from_secs(120);
 /// stops sending cursors cannot loop forever.
 const MAX_TOOL_PAGES: usize = 50;
 
-const PERM_DOMAINS: [&str; 10] = [
+const PERM_DOMAINS: [&str; 11] = [
     "filesystem",
     "network",
     "shell",
@@ -76,6 +76,7 @@ const PERM_DOMAINS: [&str; 10] = [
     "external_apis",
     "telephony",
     "media",
+    "interaction",
 ];
 const PERM_LEVELS: [&str; 5] = [
     "always_allow",
@@ -157,8 +158,6 @@ fn ensure_phase7_schema(conn: &Connection) -> Result<(), String> {
             ["%\"ask_every_time\"%"],
         );
     }
-    conn.execute_batch(&format!("PRAGMA user_version = {};", PHASE7_SCHEMA_VERSION))
-        .map_err(|e| e.to_string())?;
     // stdio transport + custom headers columns (v2, additive).
     for (col, ddl) in [
         ("command", "ALTER TABLE mcp_server_meta ADD COLUMN command TEXT NOT NULL DEFAULT '';"),
@@ -177,6 +176,10 @@ fn ensure_phase7_schema(conn: &Connection) -> Result<(), String> {
             conn.execute_batch(ddl).map_err(|e| e.to_string())?;
         }
     }
+    // Stamp the schema version only after every additive migration succeeded —
+    // a crash midway must not leave an old shape marked as current.
+    conn.execute_batch(&format!("PRAGMA user_version = {};", PHASE7_SCHEMA_VERSION))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -191,6 +194,7 @@ pub fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
     let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
     ensure_phase7_schema(&conn)?;
+    ensure_permissions_temporal_schema(&conn).map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -649,7 +653,6 @@ impl McpClient {
         headers: Vec<(String, String)>,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -678,7 +681,6 @@ impl McpClient {
         headers: Vec<(String, String)>,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         let (session, fingerprint, info) = stdio_checkout(server_id, command, &args, &env)?;
@@ -757,7 +759,7 @@ impl McpClient {
         let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Some(stdio) = self.stdio.as_mut() {
             stdio.write_line(&payload)?;
-            let raw = stdio.read_until(id, Duration::from_secs(60))?;
+            let raw = stdio.read_until(id, SSE_IDLE_DEADLINE)?;
             if let Some(err) = raw.get("error") {
                 return Err(format!("MCP error: {}", err));
             }
@@ -791,11 +793,13 @@ impl McpClient {
         if self.transport == "sse" {
             self.rpc_legacy_sse(&payload, 0, false).await?;
         } else {
-            let resp = self
-                .post_rpc(&self.url, &payload)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(
+                REQUEST_DEADLINE,
+                self.post_rpc(&self.url, &payload).send(),
+            )
+            .await
+            .map_err(|_| "MCP notify timed out".to_string())?
+            .map_err(|e| e.to_string())?;
             if !resp.status().is_success() && resp.status().as_u16() != 202 {
                 return Err(format!("MCP notify failed: HTTP {}", resp.status()));
             }
@@ -805,11 +809,13 @@ impl McpClient {
 
     /// Streamable HTTP: single POST; response is JSON or an SSE stream.
     async fn rpc_streamable(&mut self, payload: &Value, want_id: u64) -> Result<Value, String> {
-        let resp = self
-            .post_rpc(&self.url, payload)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(
+            REQUEST_DEADLINE,
+            self.post_rpc(&self.url, payload).send(),
+        )
+        .await
+        .map_err(|_| "MCP request timed out".to_string())?
+        .map_err(|e| e.to_string())?;
         let status = resp.status();
         if let Some(s) = resp
             .headers()
@@ -831,7 +837,7 @@ impl McpClient {
             .to_string();
         if ctype.contains("text/event-stream") {
             let mut reader = SseReader::new(resp);
-            let deadline = Duration::from_secs(25);
+            let deadline = SSE_IDLE_DEADLINE;
             loop {
                 match reader.next_event(deadline).await? {
                     Some((_etype, data)) => {
@@ -867,12 +873,15 @@ impl McpClient {
     ) -> Result<Option<Value>, String> {
         let mut req = self.http.get(&self.url).header("Accept", "text/event-stream");
         req = self.apply_auth(req);
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(REQUEST_DEADLINE, req.send())
+            .await
+            .map_err(|_| "MCP SSE handshake timed out".to_string())?
+            .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("MCP SSE handshake failed: HTTP {}", resp.status()));
         }
         let mut reader = SseReader::new(resp);
-        let deadline = Duration::from_secs(25);
+        let deadline = SSE_IDLE_DEADLINE;
         // 1. Wait for the `endpoint` event.
         let endpoint: String = loop {
             match reader.next_event(deadline).await? {
@@ -889,7 +898,10 @@ impl McpClient {
         //    setting it again would send the header twice (servers 415 on that).
         let preq = self.http.post(&endpoint_url).json(payload);
         let preq = self.apply_auth(preq);
-        let presp = preq.send().await.map_err(|e| e.to_string())?;
+        let presp = tokio::time::timeout(REQUEST_DEADLINE, preq.send())
+            .await
+            .map_err(|_| "MCP POST timed out".to_string())?
+            .map_err(|e| e.to_string())?;
         if !presp.status().is_success() && presp.status().as_u16() != 202 {
             let status = presp.status();
             let body = presp.text().await.unwrap_or_default();
@@ -935,6 +947,13 @@ impl McpClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol.as_str()) {
+            return Err(format!(
+                "unsupported MCP protocol version '{}' (supported: {})",
+                protocol,
+                SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+            ));
+        }
         let _ = self.notify("notifications/initialized", json!({})).await;
         self.stdio_info = Some((server_info.clone(), protocol.clone()));
         Ok((server_info, protocol))
@@ -1019,6 +1038,87 @@ fn oauth_access_token(server_id: &str) -> Option<String> {
     let raw = kr_get(&format!("{}{}", OAUTH_TOKEN_PREFIX, server_id))?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     v.get("access_token").and_then(|t| t.as_str()).map(|s| s.to_string())
+}
+
+/// Build a client, refreshing an expired OAuth access token first when the
+/// server stores a refresh token. A failed refresh surfaces honestly instead
+/// of sending a known-expired bearer.
+async fn build_mcp_client(
+    app: &tauri::AppHandle,
+    row: &ServerRow,
+    meta: &ServerMeta,
+) -> Result<McpClient, String> {
+    if meta.auth_type == "oauth"
+        && !meta.oauth_token_url.trim().is_empty()
+        && !meta.oauth_client_id.trim().is_empty()
+    {
+        let key = format!("{}{}", OAUTH_TOKEN_PREFIX, row.id);
+        if let Some(raw) = kr_get(&key) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let exp = v.get("expires_at").and_then(|x| x.as_i64());
+                let needs_refresh = exp
+                    .map(|e| e <= chrono::Utc::now().timestamp() + 60)
+                    .unwrap_or(false);
+                if needs_refresh {
+                    let rt = v.get("refresh_token").and_then(|x| x.as_str());
+                    if let Some(refresh_token) = rt {
+                        let http = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(20))
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        let resp = http
+                            .post(&meta.oauth_token_url)
+                            .form(&[
+                                ("grant_type", "refresh_token"),
+                                ("refresh_token", refresh_token),
+                                ("client_id", meta.oauth_client_id.as_str()),
+                            ])
+                            .send()
+                            .await
+                            .map_err(|e| format!("OAuth refresh request failed: {}", e))?;
+                        let body: Value = resp
+                            .json()
+                            .await
+                            .map_err(|e| format!("OAuth refresh response invalid: {}", e))?;
+                        if let Some(err) = body.get("error") {
+                            let desc = body
+                                .get("error_description")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            return Err(format!("OAuth token refresh failed: {} {}", err, desc)
+                                .trim()
+                                .to_string());
+                        }
+                        if let Some(access) = body.get("access_token").and_then(|x| x.as_str()) {
+                            let expires_in = body.get("expires_in").and_then(|x| x.as_i64());
+                            let refresh_next = body
+                                .get("refresh_token")
+                                .and_then(|x| x.as_str())
+                                .or(Some(refresh_token));
+                            let stored = json!({
+                                "access_token": access,
+                                "refresh_token": refresh_next,
+                                "token_type": body.get("token_type").and_then(|x| x.as_str()).unwrap_or("Bearer"),
+                                "expires_at": expires_in.map(|s| chrono::Utc::now().timestamp() + s),
+                            });
+                            kr_set(
+                                &key,
+                                &serde_json::to_string(&stored).map_err(|e| e.to_string())?,
+                            )?;
+                        } else {
+                            return Err("OAuth refresh returned no access_token — re-authenticate".to_string());
+                        }
+                    } else {
+                        return Err(format!(
+                            "OAuth access token for '{}' expired and no refresh token is stored — re-authenticate",
+                            row.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    build_client(row, meta)
 }
 
 fn build_client(row: &ServerRow, meta: &ServerMeta) -> Result<McpClient, String> {
@@ -1294,6 +1394,15 @@ fn upsert_meta(conn: &Connection, server_id: &str, input: &McpServerInput) -> Re
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_server_remove(app: tauri::AppHandle, server_id: String) -> Result<(), String> {
     let conn = open_db(&app)?;
+    // Drop the server's discovered tools and their metadata too; otherwise the
+    // tool registry keeps listing orphaned tools from a removed server.
+    conn.execute(
+        "DELETE FROM mcp_tool_meta WHERE tool_name IN (SELECT name FROM tools WHERE mcp_server = ?1)",
+        [server_id.as_str()],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM tools WHERE mcp_server = ?1", [server_id.as_str()])
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [server_id.as_str()])
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM mcp_server_meta WHERE server_id = ?1", [server_id.as_str()])
@@ -1353,7 +1462,10 @@ pub async fn mcp_server_list(app: tauri::AppHandle) -> Result<Vec<McpServerView>
                 Ok(Vec::new()),
                 false,
             ));
-        let (auth_type, client_id, auth_url, token_url, allowed, denied, bearer_present) = meta;
+        let (auth_type, client_id, auth_url, token_url, allowed, denied, _bearer_present) = meta;
+        // Presence is resolved from the keyring so OAuth sign-ins and cleared
+        // tokens are reflected immediately.
+        let bearer_present = bearer_present_for(&id);
         let allowed = allowed.unwrap_or_default();
         let denied = denied.unwrap_or_default();
         let tool_count: i64 = conn
@@ -1514,11 +1626,12 @@ fn enabled_map(conn: &Connection) -> HashMap<String, bool> {
 }
 
 async fn discover_tools(
+    app: &tauri::AppHandle,
     row: &ServerRow,
     meta: &ServerMeta,
 ) -> Result<(Vec<McpToolInfo>, Value, String, u64), String> {
     let started = Instant::now();
-    let mut client = build_client(row, meta)?;
+    let mut client = build_mcp_client(app, row, meta).await?;
     let (server_info, protocol) = match client.handshake_info() {
         Some(info) => info,
         None => client.handshake().await?,
@@ -1558,7 +1671,7 @@ async fn discover_tools(
 pub async fn mcp_connect(app: tauri::AppHandle, server_id: String) -> Result<McpConnectResult, String> {
     let (row, meta) = load_server(&app, &server_id)?;
     let started = Instant::now();
-    let mut client = build_client(&row, &meta)?;
+    let mut client = build_mcp_client(&app, &row, &meta).await?;
     let protocol = match client.handshake_info() {
         Some((_info, protocol)) => protocol,
         None => client.handshake().await?.1,
@@ -1578,15 +1691,8 @@ pub async fn mcp_server_test(app: tauri::AppHandle, server_id: String) -> Result
     let (row, meta) = load_server(&app, &server_id)?;
     let started = Instant::now();
     let outcome: Result<(usize, String), String> = async {
-        let mut client = build_client(&row, &meta)?;
-        let protocol = match client.handshake_info() {
-            Some((_info, protocol)) => protocol,
-            None => client.handshake().await?.1,
-        };
-        let result = client.call("tools/list", json!({})).await?;
-        let count = result.get("tools").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-        client.recycle_stdio(true);
-        Ok((count, protocol))
+        let (tools, _info, protocol, _lat) = discover_tools(&app, &row, &meta).await?;
+        Ok((tools.len(), protocol))
     }
     .await;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -1613,7 +1719,7 @@ pub async fn mcp_server_test(app: tauri::AppHandle, server_id: String) -> Result
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_tools(app: tauri::AppHandle, server_id: String) -> Result<Vec<McpToolInfo>, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let (mut tools, _info, _protocol, _lat) = discover_tools(&row, &meta).await?;
+    let (mut tools, _info, _protocol, _lat) = discover_tools(&app, &row, &meta).await?;
     let conn = open_db(&app)?;
     let emap = enabled_map(&conn);
     for t in tools.iter_mut() {
@@ -1628,17 +1734,27 @@ pub async fn mcp_list_tools(app: tauri::AppHandle, server_id: String) -> Result<
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_resources(app: tauri::AppHandle, server_id: String) -> Result<Value, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let mut client = build_client(&row, &meta)?;
-    let _ = client.handshake().await?;
-    client.call("resources/list", json!({})).await
+    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    if client.handshake_info().is_none() {
+        let _ = client.handshake().await?;
+    }
+    let result = client.call("resources/list", json!({})).await;
+    let healthy = result.is_ok();
+    client.recycle_stdio(healthy);
+    result
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_prompts(app: tauri::AppHandle, server_id: String) -> Result<Value, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let mut client = build_client(&row, &meta)?;
-    let _ = client.handshake().await?;
-    client.call("prompts/list", json!({})).await
+    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    if client.handshake_info().is_none() {
+        let _ = client.handshake().await?;
+    }
+    let result = client.call("prompts/list", json!({})).await;
+    let healthy = result.is_ok();
+    client.recycle_stdio(healthy);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1760,6 +1876,24 @@ pub async fn mcp_call_tool(
 
     // 2. Global MCP domain policy from the permissions table.
     let conn = open_db(&app)?;
+    let tool_enabled: Option<i64> = conn
+        .query_row(
+            "SELECT enabled FROM tools WHERE name = ?1 AND mcp_server = ?2",
+            params![tool_name.as_str(), server_id.as_str()],
+            |r| r.get(0),
+        )
+        .ok();
+    if tool_enabled == Some(0) {
+        let audit = audit_entry(&server_id, &tool_name, &args_json, "denied", "tool:disabled");
+        return Ok(McpCallResult {
+            ok: false,
+            result: json!({ "error": "tool is disabled in the tool registry" }),
+            is_error: true,
+            latency_ms: latency(),
+            approval_required: false,
+            audit,
+        });
+    }
     let level = perm_get_level(&conn, "mcp");
     if level == "deny" {
         let audit = audit_entry(&server_id, &tool_name, &args_json, "denied", "domain:mcp=deny");
@@ -1789,7 +1923,7 @@ pub async fn mcp_call_tool(
     //    returned in the result payload so the caller can record it.)
     let args: Value = serde_json::from_str(&args_json)
         .map_err(|e| format!("args_json is not valid JSON: {}", e))?;
-    let mut client = build_client(&row, &meta)?;
+    let mut client = build_mcp_client(&app, &row, &meta).await?;
     if client.handshake_info().is_none() {
         let _ = client.handshake().await?;
     }
@@ -2086,8 +2220,8 @@ pub fn perm_get_effective_level(
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?4)
              ORDER BY
-               CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END,  -- agent-specific first
                CASE WHEN tool = ?2 THEN 0 ELSE 1 END,      -- tool-specific first
+               CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END,  -- then agent-specific
                granted_at DESC
              LIMIT 1",
         )

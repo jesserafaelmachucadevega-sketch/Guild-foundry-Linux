@@ -86,6 +86,7 @@ CREATE INDEX IF NOT EXISTS idx_adrs_run ON adrs(run_id);
 fn db_conn(app: &AppHandle) -> Result<Connection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let conn = Connection::open(dir.join("guild-foundry-ai.db")).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     conn.execute_batch(MIGRATION_PHASE5)
         .map_err(|e| e.to_string())?;
     // Reuse the Phase 1 `runs` table; add builder columns idempotently.

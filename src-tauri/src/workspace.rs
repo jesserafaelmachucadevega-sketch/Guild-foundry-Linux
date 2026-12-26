@@ -96,10 +96,12 @@ pub(crate) fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, Strin
     let joined = root.join(rel_path);
 
     // Canonicalize the longest existing prefix to resolve symlinks, then
-    // re-append the (nonexistent) remainder.
+    // re-append the (nonexistent) remainder. `symlink_metadata` (not `exists`)
+    // treats a dangling symlink as existing so it is rejected instead of being
+    // followed on write.
     let mut probe = joined.clone();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
+    while fs::symlink_metadata(&probe).is_err() {
         match probe.file_name() {
             Some(name) => {
                 suffix.push(name.to_os_string());
@@ -233,6 +235,30 @@ pub(crate) fn search_files(root: &Path, query: &str) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
+/// Agent-initiated write: checkpoint an existing file first and append to the
+/// audit log, matching the ws_* command path.
+pub(crate) fn write_file_audited(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    let root = canonical_root(root)?;
+    let exists = resolve_sandboxed(&root, rel)
+        .map(|p| p.is_file())
+        .unwrap_or(false);
+    if exists {
+        snapshot_create(&root, &format!("auto: before write {}", rel))?;
+    }
+    write_file(&root, rel, content)?;
+    audit(&root, "write", rel, &format!("{} bytes", content.len()));
+    Ok(())
+}
+
+/// Agent-initiated create: audited like ws_create.
+pub(crate) fn create_file_audited(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    let root = canonical_root(root)?;
+    create_entry(&root, rel, false)?;
+    write_file(&root, rel, content)?;
+    audit(&root, "create", rel, &format!("{} bytes", content.len()));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -326,6 +352,28 @@ fn checkpoints_root(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Heavy / VCS directories that are never copied into a checkpoint and never
+/// deleted by a restore. Checkpoints are independent of Git, so `.git` is
+/// preserved; dependency and build caches can always be regenerated.
+const SNAPSHOT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+];
+
+fn is_snapshot_skipped(path: &Path) -> bool {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => SNAPSHOT_SKIP_DIRS.contains(&name),
+        None => false,
+    }
+}
+
 fn snapshot_create(root: &Path, label: &str) -> Result<SnapshotManifest, String> {
     let canonical = canonical_root(root)?;
     let id = Uuid::new_v4().to_string();
@@ -336,12 +384,18 @@ fn snapshot_create(root: &Path, label: &str) -> Result<SnapshotManifest, String>
     for entry in WalkDir::new(&canonical)
         .min_depth(1)
         .into_iter()
+        .filter_entry(|e| {
+            if is_gf_path(e.path(), &canonical) {
+                return false;
+            }
+            if e.depth() > 0 && e.file_type().is_dir() && is_snapshot_skipped(e.path()) {
+                return false;
+            }
+            true
+        })
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if is_gf_path(path, &canonical) {
-            continue;
-        }
         let rel = path
             .strip_prefix(&canonical)
             .map_err(|e| format!("cannot relativize path: {}", e))?;
@@ -399,9 +453,7 @@ fn snapshot_list(root: &Path) -> Result<Vec<SnapshotInfo>, String> {
 }
 
 fn snapshot_dir(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || id.contains('/') || id.contains("..") {
-        return Err("invalid snapshot id".to_string());
-    }
+    Uuid::parse_str(id).map_err(|_| "invalid snapshot id".to_string())?;
     let canonical = canonical_root(root)?;
     let dir = checkpoints_root(&canonical)?.join(id);
     if !dir.is_dir() {
@@ -419,15 +471,17 @@ fn snapshot_restore(root: &Path, id: &str) -> Result<SnapshotManifest, String> {
     // Auto-checkpoint current state before destroying anything.
     snapshot_create(&canonical, "auto: pre-restore")?;
 
-    // Remove everything except `.gf`.
+    // Remove everything except `.gf`, `.git`, and skipped build/dependency dirs.
     for entry in fs::read_dir(&canonical).map_err(|e| format!("cannot read root: {}", e))? {
         let entry = entry.map_err(|e| format!("dir read failed: {}", e))?;
         let path = entry.path();
-        if path
+        let skip = path
             .file_name()
             .map(|n| n == GF_DIR)
             .unwrap_or(false)
-        {
+            || (entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && is_snapshot_skipped(&path));
+        if skip {
             continue;
         }
         if path.is_dir() {
@@ -750,19 +804,33 @@ fn effective_root(app: &tauri::AppHandle, root: &str) -> Result<PathBuf, String>
         // /usr, /bin, /sbin, /proc, /sys, /dev, and SSH/GPG key dirs.
         let low = root.trim().to_lowercase();
         let blocked = [
-            "/", "/root", "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev",
+            "/root", "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev", "/boot",
         ];
-        if blocked.iter().any(|b| low == *b || low.starts_with(&format!("{}/", b))) {
+        if low == "/" || blocked.iter().any(|b| low == *b || low.starts_with(&format!("{}/", b))) {
             return Err("refused: system directory cannot be a project root".to_string());
         }
         if low.ends_with("/.ssh") || low.ends_with("/.gnupg") || low.contains("/.ssh/") || low.contains("/.gnupg/") {
             return Err("refused: credential directories cannot be a project root".to_string());
         }
-        if p.is_dir() {
-            return Ok(p);
+        // Resolve symlinks on the root (or its nearest existing ancestor) so a
+        // symlink into /etc cannot bypass the string checks above.
+        let resolved = canonical_or_existing_ancestor(&p)?;
+        if resolved == Path::new("/")
+            || blocked.iter().any(|b| {
+                let bp = Path::new(b);
+                resolved == bp || resolved.starts_with(bp)
+            })
+            || resolved.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy();
+                DENIED_COMPONENTS.iter().any(|d| *d == &*name)
+            })
+        {
+            return Err("refused: system or credential directory cannot be a project root".to_string());
         }
-        fs::create_dir_all(&p).map_err(|e| format!("cannot create project root: {}", e))?;
-        return Ok(p);
+        if !p.is_dir() {
+            fs::create_dir_all(&p).map_err(|e| format!("cannot create project root: {}", e))?;
+        }
+        return canonical_root(&p);
     }
     let data_dir = app
         .path()
@@ -771,6 +839,28 @@ fn effective_root(app: &tauri::AppHandle, root: &str) -> Result<PathBuf, String>
     let projects = data_dir.join("projects");
     fs::create_dir_all(&projects).map_err(|e| format!("cannot create projects dir: {}", e))?;
     Ok(projects)
+}
+
+/// Canonicalize `p` when it exists, otherwise canonicalize the longest existing
+/// ancestor and re-append the missing suffix. A dangling symlink fails here.
+fn canonical_or_existing_ancestor(p: &Path) -> Result<PathBuf, String> {
+    let mut probe = p.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while fs::symlink_metadata(&probe).is_err() {
+        match probe.file_name() {
+            Some(name) => suffix.push(name.to_os_string()),
+            None => break,
+        }
+        if !probe.pop() {
+            break;
+        }
+    }
+    let mut base = fs::canonicalize(&probe)
+        .map_err(|e| format!("cannot resolve project root: {}", e))?;
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
 }
 
 #[tauri::command]
@@ -893,8 +983,14 @@ pub fn ws_delete(
     rel: String,
 ) -> Result<(), String> {
     let root = effective_root(&app, &project_root)?;
+    if rel.trim().is_empty() {
+        return Err("refusing to delete the project root".to_string());
+    }
     let path = resolve_sandboxed(&root, &rel)?;
-    if !path.exists() {
+    if path == canonical_root(&root)? {
+        return Err("refusing to delete the project root".to_string());
+    }
+    if !path.exists() && fs::symlink_metadata(&path).is_err() {
         return Err("path does not exist".to_string());
     }
     // Auto-checkpoint before any destructive delete.
@@ -946,6 +1042,9 @@ pub fn ws_move(
     dest: String,
 ) -> Result<(), String> {
     let root = effective_root(&app, &project_root)?;
+    if rel.trim().is_empty() || dest.trim().is_empty() {
+        return Err("source and destination paths are required".to_string());
+    }
     let src = resolve_sandboxed(&root, &rel)?;
     let dst = resolve_sandboxed(&root, &dest)?;
     if dst.exists() {

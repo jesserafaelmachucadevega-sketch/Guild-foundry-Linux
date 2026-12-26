@@ -114,6 +114,7 @@ fn db_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 
 fn open(app: &AppHandle) -> Result<Connection, String> {
     let conn = Connection::open(db_path(app)?).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     conn.execute_batch(MIGRATION).map_err(|e| e.to_string())?;
     // Best-effort: older DBs lack the column; ignore if it already exists.
     let _ = conn.execute_batch(MIGRATION_AUTO_APPROVE);
@@ -350,16 +351,27 @@ pub fn start_ticker(app: AppHandle) {
             let _lock = guard.lock().unwrap();
             let due: Vec<ScheduledTask> = (|| -> Result<Vec<ScheduledTask>, String> {
                 let conn = open(&app)?;
-                let now = Local::now().to_rfc3339();
+                let now = Local::now();
                 let mut stmt = conn
-                    .prepare("SELECT id,name,task_prompt,provider_id,model_id,schedule_kind,interval_minutes,daily_at,enabled,last_run_at,next_run_at,last_status,last_summary,auto_approve FROM scheduled_tasks WHERE enabled=1 AND next_run_at IS NOT NULL AND next_run_at <= ?")
+                    .prepare("SELECT id,name,task_prompt,provider_id,model_id,schedule_kind,interval_minutes,daily_at,enabled,last_run_at,next_run_at,last_status,last_summary,auto_approve FROM scheduled_tasks WHERE enabled=1 AND next_run_at IS NOT NULL")
                     .map_err(|e| e.to_string())?;
                 let tasks = stmt
-                    .query_map(params![now], row_to_task)
+                    .query_map([], row_to_task)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
-                Ok(tasks)
+                // Compare parsed timestamps instead of RFC3339 strings so DST
+                // transitions and timezone-offset changes cannot misfire.
+                Ok(tasks
+                    .into_iter()
+                    .filter(|t| {
+                        t.next_run_at
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp() <= now.timestamp())
+                            .unwrap_or(false)
+                    })
+                    .collect())
             })()
             .unwrap_or_default();
             for task in due {

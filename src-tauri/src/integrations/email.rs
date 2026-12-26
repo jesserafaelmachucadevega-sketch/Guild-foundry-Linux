@@ -406,7 +406,15 @@ pub fn send(
         .multipart(mixed)
         .map_err(|e| format!("could not build the email: {}", e))?;
 
-    let transport = SmtpTransport::relay(&acc.smtp_host)
+    // Port 465 is implicit TLS (SMTPS); everything else (587/25) upgrades
+    // with STARTTLS. lettre's `relay` is SMTPS and `starttls_relay` is
+    // STARTTLS — picking by port prevents opaque TLS failures on 465.
+    let builder = if acc.smtp_port == 465 {
+        SmtpTransport::relay(&acc.smtp_host)
+    } else {
+        SmtpTransport::starttls_relay(&acc.smtp_host)
+    };
+    let transport = builder
         .map_err(|e| format!("SMTP setup failed for {}: {}", acc.smtp_host, e))?
         .port(acc.smtp_port)
         .credentials(Credentials::new(acc.user.clone(), pass))

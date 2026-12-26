@@ -202,27 +202,29 @@ async fn chat(
         .unwrap_or(0);
 
     // Persist on the same thread the desktop uses, so the conversation
-    // continues in both directions.
+    // continues in both directions. Serialized append prevents concurrent
+    // desktop saves from clobbering the phone's messages.
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut updated = existing;
-    updated.push(json!({
-        "id": uuid::Uuid::new_v4().to_string(),
-        "role": "user",
-        "text": message,
-        "full": message,
-        "from": "mobile",
-        "ts": now_ms,
-    }));
-    updated.push(json!({
-        "id": uuid::Uuid::new_v4().to_string(),
-        "role": "assistant",
-        "text": reply.clone(),
-        "full": reply.clone(),
-        "modelName": model_id,
-        "from": "mobile",
-        "ts": now_ms,
-    }));
-    if let Err(e) = crate::harness::harness_thread_save(ctx.app.clone(), updated, None) {
+    let extra = vec![
+        json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "role": "user",
+            "text": message,
+            "full": message,
+            "from": "mobile",
+            "ts": now_ms,
+        }),
+        json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "role": "assistant",
+            "text": reply.clone(),
+            "full": reply.clone(),
+            "modelName": model_id,
+            "from": "mobile",
+            "ts": now_ms,
+        }),
+    ];
+    if let Err(e) = crate::harness::append_thread_messages(&ctx.app, None, extra) {
         // The reply is still valid; surface the persistence failure honestly.
         return Ok(Json(json!({
             "reply": reply,

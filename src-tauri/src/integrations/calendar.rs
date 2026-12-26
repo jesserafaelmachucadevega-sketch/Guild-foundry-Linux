@@ -145,6 +145,8 @@ struct IcsEvent {
     end: String,
     rrule: String,
     href: String,
+    /// Raw ATTENDEE property lines, preserved verbatim on update.
+    attendees: Vec<String>,
 }
 
 fn unfold_ics(raw: &str) -> Vec<String> {
@@ -220,6 +222,7 @@ fn parse_events(ics: &str) -> Vec<IcsEvent> {
                     "DTSTART" => c.start = value.trim().to_string(),
                     "DTEND" => c.end = value.trim().to_string(),
                     "RRULE" => c.rrule = value.trim().to_string(),
+                    "ATTENDEE" => c.attendees.push(line.clone()),
                     _ => {}
                 }
             }
@@ -310,11 +313,16 @@ fn build_ics(
         out.push_str(&format!("RRULE:{}\r\n", rrule));
     }
     for a in attendees {
-        out.push_str(&format!(
-            "ATTENDEE;CN={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{}\r\n",
-            escape_text(a),
-            a
-        ));
+        if a.to_ascii_uppercase().starts_with("ATTENDEE") {
+            out.push_str(a.trim_end());
+            out.push_str("\r\n");
+        } else {
+            out.push_str(&format!(
+                "ATTENDEE;CN={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{}\r\n",
+                escape_text(a),
+                a
+            ));
+        }
     }
     out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     out
@@ -447,7 +455,7 @@ pub fn update_event(
 ) -> Result<Value, String> {
     let acc = load_account(app)?;
     let pass = load_password()?;
-    let href = resolve_href(&acc, event_id);
+    let href = resolve_href(&acc, event_id)?;
     let (get_code, existing) = tauri::async_runtime::block_on(dav_request(
         &acc,
         &pass,
@@ -475,7 +483,7 @@ pub fn update_event(
             Some(t) => ics_time(t)?,
             None => cur.end.clone(),
         },
-        &[],
+        &cur.attendees,
         &cur.rrule,
     );
     let (code, resp) = tauri::async_runtime::block_on(dav_request_raw(
@@ -494,7 +502,7 @@ pub fn update_event(
 pub fn delete_event(app: &tauri::AppHandle, event_id: &str) -> Result<Value, String> {
     let acc = load_account(app)?;
     let pass = load_password()?;
-    let href = resolve_href(&acc, event_id);
+    let href = resolve_href(&acc, event_id)?;
     let (code, resp) = tauri::async_runtime::block_on(dav_request(
         &acc,
         &pass,
@@ -508,12 +516,42 @@ pub fn delete_event(app: &tauri::AppHandle, event_id: &str) -> Result<Value, Str
     Ok(json!({ "deleted": true, "href": href }))
 }
 
-fn resolve_href(acc: &CalendarAccount, event_id: &str) -> String {
-    if event_id.starts_with("http://") || event_id.starts_with("https://") {
-        event_id.to_string()
-    } else {
-        format!("{}{}.ics", collection_url(&acc.base_url), event_id.trim_end_matches(".ics"))
+/// Resolve an event id/href to an absolute URL inside the configured calendar
+/// collection. Never allow a caller-supplied URL or `..` traversal to point the
+/// authenticated CalDAV request (and its credentials) at another host.
+fn resolve_href(acc: &CalendarAccount, event_id: &str) -> Result<String, String> {
+    let base_url = collection_url(&acc.base_url);
+    let base = reqwest::Url::parse(&base_url)
+        .map_err(|e| format!("invalid calendar base URL: {}", e))?;
+    let id = event_id.trim();
+    if id.is_empty() {
+        return Err("event id is required".to_string());
     }
+    let candidate = if id.starts_with("http://") || id.starts_with("https://") {
+        reqwest::Url::parse(id).map_err(|e| format!("invalid event href: {}", e))?
+    } else if id.starts_with('/') {
+        base.join(id)
+            .map_err(|e| format!("invalid event href: {}", e))?
+    } else {
+        if id.split(|c| c == '/' || c == '\\').any(|part| part == "..") {
+            return Err("event id must not contain path traversal".to_string());
+        }
+        let suffix = if id.ends_with(".ics") {
+            id.to_string()
+        } else {
+            format!("{}.ics", id)
+        };
+        base.join(&suffix)
+            .map_err(|e| format!("invalid event id: {}", e))?
+    };
+    if candidate.scheme() != base.scheme()
+        || candidate.host_str() != base.host_str()
+        || candidate.port_or_known_default() != base.port_or_known_default()
+        || !candidate.path().starts_with(base.path())
+    {
+        return Err("event href is outside the configured calendar collection".to_string());
+    }
+    Ok(candidate.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]

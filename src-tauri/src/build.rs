@@ -659,7 +659,7 @@ pub(crate) fn build_start_impl(root: &std::path::Path, target: &str) -> Result<S
 
     let app_clone = app.clone();
     let bid = build_id.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         build_loop(app_clone, bid).await;
     });
     Ok(build_id)
@@ -2044,7 +2044,7 @@ pub struct BuildStatus {
     failure_report_path: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn build_start(
     app: tauri::AppHandle,
     project_root: String,
@@ -2054,7 +2054,7 @@ pub(crate) fn build_start(
     build_start_impl(Path::new(&project_root), &target)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn build_status(
     app: tauri::AppHandle,
     build_id: String,
@@ -2070,7 +2070,7 @@ pub(crate) fn build_status(
     })
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn build_cancel(app: tauri::AppHandle, build_id: String) -> Result<(), String> {
     init_build_engine(&app)?;
     let s = get_state(&build_id)?;
@@ -2078,7 +2078,7 @@ pub(crate) fn build_cancel(app: tauri::AppHandle, build_id: String) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn test_run(
     app: tauri::AppHandle,
     project_root: String,
@@ -2090,12 +2090,12 @@ pub(crate) async fn test_run(
         .map_err(|e| format!("test task failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn template_list() -> Vec<TemplateMeta> {
     all_templates()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn template_instantiate(
     template_id: String,
     dest_root: String,
@@ -2105,7 +2105,7 @@ pub(crate) fn template_instantiate(
     Ok(target.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn artifact_create(
     app: tauri::AppHandle,
     build_id: String,
@@ -2116,7 +2116,7 @@ pub(crate) fn artifact_create(
     artifact_create_impl(&build_id, &kind, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn artifact_list(
     app: tauri::AppHandle,
     build_id: Option<String>,
@@ -2181,7 +2181,7 @@ pub struct ArtifactDetail {
     created_at: String,
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn artifact_get(
     app: tauri::AppHandle,
     artifact_id: String,
@@ -2211,7 +2211,7 @@ pub struct VerifyResult {
     actual: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn artifact_verify(
     app: tauri::AppHandle,
     artifact_id: String,
@@ -2234,7 +2234,7 @@ pub struct ExportResult {
     path: String,
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn artifact_export(
     app: tauri::AppHandle,
     artifact_id: String,
@@ -2258,7 +2258,7 @@ pub(crate) fn artifact_export(
     })
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn release_create(
     app: tauri::AppHandle,
     build_id: String,

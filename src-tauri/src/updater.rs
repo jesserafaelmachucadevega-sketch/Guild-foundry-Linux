@@ -20,6 +20,7 @@
 // confirmation from the UI AND must run natively.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri_plugin_store::StoreExt;
 
@@ -298,6 +299,67 @@ pub async fn updater_download_install(
         size_bytes: size,
         note: "Downloaded and staged for review. Nothing has been installed — install only after you explicitly confirm in the UI.".to_string(),
     })
+}
+
+/// Install a previously staged update after the user types the explicit
+/// confirmation. Only files staged by this updater (in temp, with the
+/// updater's prefix) are accepted. .deb uses `pkexec apt-get install`;
+/// .AppImage replaces the running AppImage path from `$APPIMAGE`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn updater_install_staged(path: String, confirmed: bool) -> Result<String, String> {
+    if !confirmed {
+        return Err("install requires explicit typed confirmation".to_string());
+    }
+    let staged = std::fs::canonicalize(path.trim())
+        .map_err(|e| format!("staged update file not found: {}", e))?;
+    let temp_root = std::fs::canonicalize(std::env::temp_dir())
+        .map_err(|e| format!("cannot resolve temp dir: {}", e))?;
+    let name = staged
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if !staged.starts_with(&temp_root) || !name.starts_with("guild-foundry-update-") {
+        return Err("refused: only a staged update downloaded by the updater can be installed".to_string());
+    }
+    let lower = name.to_lowercase();
+    if lower.ends_with(".deb") {
+        let status = std::process::Command::new("pkexec")
+            .args(["apt-get", "install", "-y"])
+            .arg(&staged)
+            .status();
+        match status {
+            Ok(s) if s.success() => Ok(
+                "Update installed with apt. Restart Guild Foundry AI to use the new version.".to_string(),
+            ),
+            Ok(s) => Err(format!("apt install exited with status {}", s)),
+            Err(e) => Err(format!(
+                "Could not launch pkexec (is policykit installed?): {}. Install manually with: sudo apt install {}",
+                e,
+                staged.display()
+            )),
+        }
+    } else if lower.ends_with(".appimage") {
+        let target = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|p| Path::new(p).is_file())
+            .ok_or_else(|| {
+                "This session is not running from a packaged AppImage; install the staged file manually."
+                    .to_string()
+            })?;
+        let target_path = PathBuf::from(&target);
+        let tmp_dest = target_path.with_extension("appimage-update-tmp");
+        std::fs::copy(&staged, &tmp_dest)
+            .map_err(|e| format!("cannot copy staged AppImage: {}", e))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot mark AppImage executable: {}", e))?;
+        std::fs::rename(&tmp_dest, &target_path)
+            .map_err(|e| format!("cannot replace current AppImage: {}", e))?;
+        Ok("Update copied over the current AppImage. Quit and relaunch the app to use it.".to_string())
+    } else {
+        Err("unsupported update package format (expected .deb or .AppImage)".to_string())
+    }
 }
 
 /// Clear any recorded postponement (e.g. the user wants to be reminded again).

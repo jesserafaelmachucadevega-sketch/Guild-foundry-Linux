@@ -163,6 +163,11 @@ pub fn media_local_set_model(
     let trimmed = path.trim();
     match kind.as_str() {
         "whisper" => {
+            if trimmed.is_empty() {
+                crate::settings::settings_set(app, WHISPER_MODEL_KEY.to_string(), json!(""))
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
             let pb = PathBuf::from(trimmed);
             if !pb.is_file() {
                 return Err(format!("file not found: {}", pb.display()));
@@ -175,6 +180,11 @@ pub fn media_local_set_model(
             .map_err(|e| e.to_string())?;
         }
         "kokoro" => {
+            if trimmed.is_empty() {
+                crate::settings::settings_set(app, KOKORO_DIR_KEY.to_string(), json!(""))
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
             let pb = PathBuf::from(trimmed);
             if !pb.is_dir() {
                 return Err(format!("directory not found: {}", pb.display()));

@@ -206,15 +206,27 @@ pub fn call_start(
     Err(twilio_error(code, &text))
 }
 
+fn validate_call_sid(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.len() < 4
+        || s.len() > 64
+        || !s.starts_with("CA")
+        || !s.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("invalid Twilio call SID (expected a CA… identifier)".to_string());
+    }
+    Ok(s.to_string())
+}
+
 pub fn call_status(app: &tauri::AppHandle, call_sid: Option<&str>) -> Result<Value, String> {
     let (sid, _from) = load_config(app)?;
     let token = load_token()?;
     match call_sid {
         Some(s) if !s.trim().is_empty() => {
+            let s = validate_call_sid(s)?;
             let url = format!(
                 "https://api.twilio.com/2010-04-01/Accounts/{}/Calls/{}.json",
-                sid,
-                s.trim()
+                sid, s
             );
             let (code, text) = tauri::async_runtime::block_on(get_json(&sid, &token, &url))?;
             if code == 200 {
@@ -310,13 +322,10 @@ pub fn record_enabled(app: &tauri::AppHandle) -> bool {
 pub fn call_recordings(app: &tauri::AppHandle, call_sid: &str) -> Result<Value, String> {
     let (sid, _from) = load_config(app)?;
     let token = load_token()?;
-    if call_sid.trim().is_empty() {
-        return Err("call_recordings needs a call sid".to_string());
-    }
+    let call_sid = validate_call_sid(call_sid)?;
     let url = format!(
         "https://api.twilio.com/2010-04-01/Accounts/{}/Calls/{}/Recordings.json",
-        sid,
-        call_sid.trim()
+        sid, call_sid
     );
     let (code, text) = tauri::async_runtime::block_on(get_json(&sid, &token, &url))?;
     if code != 200 {
@@ -370,6 +379,7 @@ fn download_recording(
 ) -> Result<(String, std::path::PathBuf), String> {
     let (sid, _from) = load_config(app)?;
     let token = load_token()?;
+    let call_sid = validate_call_sid(call_sid)?;
     let list_url = format!(
         "https://api.twilio.com/2010-04-01/Accounts/{}/Calls/{}/Recordings.json",
         sid,
@@ -380,10 +390,11 @@ fn download_recording(
         return Err(twilio_error(code, &text));
     }
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    // Twilio returns recordings newest-first; take the first (most recent).
     let newest = v
         .get("recordings")
         .and_then(|r| r.as_array())
-        .and_then(|a| a.last())
+        .and_then(|a| a.first())
         .ok_or_else(|| {
             "this call has no recordings — recordings only exist when 'Record calls' was enabled before the call started".to_string()
         })?;
@@ -439,7 +450,7 @@ fn download_recording(
 /// model/helper is missing.
 pub fn transcribe_call(app: &tauri::AppHandle, call_sid: Option<&str>) -> Result<Value, String> {
     let call_sid = match call_sid.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
+        Some(s) => validate_call_sid(s)?,
         None => latest_call_sid(app)?,
     };
     let (rec_sid, path) = download_recording(app, &call_sid)?;

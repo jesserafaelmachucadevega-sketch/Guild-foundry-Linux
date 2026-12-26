@@ -55,18 +55,25 @@ pub fn fetch(
         let final_url = resp.url().to_string();
 
         // Stream with a hard byte cap so huge pages cannot exhaust memory.
+        // The timeout wraps the whole body read, not just the headers/send.
         let mut resp = resp;
-        let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("read failed: {}", e))?
-        {
-            buf.extend_from_slice(&chunk);
-            if buf.len() >= MAX_BYTES {
-                break;
+        let cap = MAX_BYTES;
+        let buf = tokio::time::timeout(Duration::from_secs(timeout), async {
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("read failed: {}", e))?
+            {
+                buf.extend_from_slice(&chunk);
+                if buf.len() >= cap {
+                    break;
+                }
             }
-        }
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|_| format!("response body timed out after {}s", timeout))??;
         let truncated = buf.len() >= MAX_BYTES;
         let raw = String::from_utf8_lossy(&buf).to_string();
         let title = extract_title(&raw);

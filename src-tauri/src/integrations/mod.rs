@@ -79,7 +79,11 @@ fn snip(s: &str, max: usize) -> String {
     if t.len() <= max {
         return t;
     }
-    format!("{}…", &t[..max])
+    let mut end = max;
+    while end > 0 && !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &t[..end])
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,10 +343,10 @@ pub async fn integration_handshake(
                 Ok(map_status(&svc, code, &body, "Hugging Face token accepted.".to_string()))
             }
             "fal" => {
-                // Fal has no free key-check endpoint; probe the queue gateway.
-                // The gateway authenticates before routing, so 401/403 means
-                // a bad key while any other HTTP status means the key was
-                // accepted at the gateway (nothing is generated or billed).
+                // Fal exposes no free key-check endpoint. Probing the queue
+                // gateway returns 404 for both valid and invalid keys, so a
+                // 2xx-less response cannot be presented as "key accepted".
+                // Report honestly: saved, not verifiable until first use.
                 let (code, body) = get(
                     "https://queue.fal.run/",
                     &[("Authorization", &format!("Key {}", key))],
@@ -351,8 +355,16 @@ pub async fn integration_handshake(
                 if code == 401 || code == 403 {
                     return Ok(map_status(&svc, code, &body, String::new()));
                 }
-                Ok(status(&svc, true, Some(code), "200", "Ready",
-                    "Fal gateway accepted the key (probe only — nothing generated or billed).".to_string()))
+                Ok(status(
+                    &svc,
+                    false,
+                    Some(code),
+                    "UNVERIFIED",
+                    "Cannot verify without a request",
+                    "Fal has no free key-check endpoint — the gateway answered HTTP ".to_string()
+                        + &code.to_string()
+                        + " for this probe. The key is saved; its validity is confirmed on your first generation.",
+                ))
             }
             other => Err(format!("unknown integration service: {}", other)),
         }

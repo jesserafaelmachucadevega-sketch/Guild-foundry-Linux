@@ -16,14 +16,16 @@
 // never relies on string matching alone: the cwd is always confined, timeouts
 // are always enforced, and destructive fs ops still checkpoint via workspace.rs.
 //
-// Resource limits (rlimit) are NOT implemented: they require the `libc` crate,
-// which is not in the dependency set. Marked NOT VERIFIED; see .integration/phase-4.md.
+// Resource limits are applied at exec time via pre_exec: no core dumps, a
+// 1 GiB single-file write cap, and a CPU ceiling just above the wall timeout.
+// See apply_resource_limits().
 //
 // NOT VERIFIED: this file has not been compiled (no Rust toolchain in this
 // build environment).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,6 +50,29 @@ pub struct ExecOut {
     pub timed_out: bool,
 }
 
+fn apply_resource_limits(cmd: &mut Command, cpu_secs: Option<u64>) {
+    unsafe {
+        cmd.pre_exec(move || {
+            // No core dumps.
+            let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::setrlimit(libc::RLIMIT_CORE, &core);
+            // At most 1 GiB per file written by a child.
+            let fsize_limit: libc::rlim_t = 1024 * 1024 * 1024;
+            let fsize = libc::rlimit {
+                rlim_cur: fsize_limit,
+                rlim_max: fsize_limit,
+            };
+            libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
+            if let Some(secs) = cpu_secs {
+                let cap = secs.saturating_add(5) as libc::rlim_t;
+                let cpu = libc::rlimit { rlim_cur: cap, rlim_max: cap };
+                libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Execute `cmd` with `args` inside `root`, synchronously, with a hard
 /// timeout. The child is killed on timeout; `timed_out` reports it.
 pub(crate) fn exec_command(
@@ -58,15 +83,19 @@ pub(crate) fn exec_command(
 ) -> Result<ExecOut, String> {
     let root = canonical_root_checked(root)?;
     let binary = resolve_binary(cmd)?;
-    let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
+    let timeout_secs = timeout_secs.clamp(1, 3600);
+    let timeout = Duration::from_secs(timeout_secs);
 
-    let mut child = Command::new(&binary)
+    let mut command = Command::new(&binary);
+    command
         .args(args)
         .current_dir(&root)
         .envs(sanitized_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_resource_limits(&mut command, Some(timeout_secs));
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start '{}': {}", cmd, e))?;
 
@@ -160,7 +189,17 @@ pub(crate) fn sanitized_env() -> Vec<(String, String)> {
 }
 
 fn canonical_root_checked(root: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(root).map_err(|e| format!("project root is not accessible: {}", e))
+    let canonical =
+        std::fs::canonicalize(root).map_err(|e| format!("project root is not accessible: {}", e))?;
+    const BLOCKED: &[&str] = &[
+        "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev", "/boot", "/root",
+    ];
+    if canonical == Path::new("/")
+        || BLOCKED.iter().any(|b| canonical.starts_with(*b))
+    {
+        return Err("refused: commands cannot run in a system directory".to_string());
+    }
+    Ok(canonical)
 }
 
 /// Never run a command through a shell, and never allow an empty/absolute-escape.
@@ -173,8 +212,14 @@ fn resolve_binary(cmd: &str) -> Result<String, String> {
     if trimmed.contains('\0') {
         return Err("command contains NUL byte".to_string());
     }
-    // Explicitly forbid invoking a shell; the engine never needs one.
-    if matches!(trimmed, "sh" | "bash" | "zsh" | "fish" | "dash") {
+    // Explicitly forbid invoking a shell; the engine never needs one. Match on
+    // the resolved basename so `/bin/bash` and `env` wrappers cannot slip past.
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "csh", "tcsh", "rbash",
+        "busybox", "env",
+    ];
+    if SHELLS.contains(&base) {
         return Err("interactive shells are not allowed; run the binary directly".to_string());
     }
     Ok(trimmed.to_string())
@@ -376,13 +421,16 @@ pub fn term_start(
     let root = canonical_root_checked(Path::new(&project_root))?;
     let binary = resolve_binary(&cmd)?;
 
-    let mut child = Command::new(&binary)
+    let mut command = Command::new(&binary);
+    command
         .args(&args)
         .current_dir(&root)
         .envs(sanitized_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_resource_limits(&mut command, None);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start '{}': {}", cmd, e))?;
 
@@ -413,10 +461,27 @@ pub fn term_start(
         let app = app.clone();
         let id = id.clone();
         thread::spawn(move || {
-            if let Ok(mut guard) = child_handle.lock() {
-                if let Some(mut c) = guard.take() {
-                    let _ = c.wait();
+            // Poll `try_wait` while holding the handle lock only briefly; this
+            // keeps `term_kill` able to take and kill the child at any time.
+            loop {
+                let done = {
+                    let Ok(mut guard) = child_handle.lock() else { break };
+                    let status = match guard.as_mut() {
+                        Some(c) => c
+                            .try_wait()
+                            .map(|o| o.is_some())
+                            .unwrap_or(true),
+                        None => true, // term_kill took it
+                    };
+                    if status {
+                        guard.take();
+                    }
+                    status
+                };
+                if done {
+                    break;
                 }
+                thread::sleep(Duration::from_millis(100));
             }
             if let Ok(mut r) = running.lock() {
                 *r = false;
@@ -494,11 +559,10 @@ pub fn term_kill(id: String) -> Result<(), String> {
         .map_err(|_| "process registry poisoned".to_string())?;
     let proc = reg.remove(&id).ok_or_else(|| "unknown process id".to_string())?;
     drop(reg);
-    if let Ok(mut guard) = proc.child.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    let child = proc.child.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     if let Ok(mut r) = proc.running.lock() {
         *r = false;

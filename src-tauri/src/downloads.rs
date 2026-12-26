@@ -11,11 +11,21 @@
 //      HuggingFace API (gated flag, exact filename, exact byte size);
 //   2. a DISCOVER search — HuggingFace's trending GGUF models on demand.
 //
-// This slice answers "what fits" and "where is it". Fetching the bytes with
-// progress and resume is the next slice (model_download_* commands).
+// This file answers "what fits" / "where is it" AND fetches the bytes:
+// `model_download_start` streams with resume + progress events into the GGUF
+// model folder, verifies the size, and registers the model with the local
+// llama.cpp provider. `model_discover_files` lists the GGUF files inside a
+// discovered repo so any of them can be downloaded too.
 
 use serde::Serialize;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
 
 /// One GPU as reported by the platform tooling.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -391,6 +401,396 @@ fn urlencode(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Downloader — resumable fetch with progress events, size verification, cancel
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgress {
+    pub job_id: String,
+    pub file: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: f64,
+    pub state: String, // downloading | done | cancelled | failed
+    pub error: Option<String>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiscoveredFile {
+    pub repo: String,
+    pub file: String,
+    pub size_bytes: u64,
+    pub url: String,
+}
+
+fn cancel_map() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn safe_gguf_name(name: &str) -> Result<String, String> {
+    let base = name.trim();
+    if base.is_empty() || base.starts_with('.') || base.contains('/') || base.contains('\\') {
+        return Err("invalid model file name".to_string());
+    }
+    if !base.to_ascii_lowercase().ends_with(".gguf") {
+        return Err("model file must be a .gguf file".to_string());
+    }
+    if !base
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("model file name contains unsupported characters".to_string());
+    }
+    Ok(base.to_string())
+}
+
+fn emit_progress(app: &tauri::AppHandle, p: &DownloadProgress) {
+    let _ = app.emit("model://download-progress", p);
+}
+
+async fn run_download(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    file: &str,
+    url: &str,
+    expected: Option<u64>,
+    final_path: &Path,
+    part_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<DownloadProgress, String> {
+    // Already fully downloaded: verify by size when known, then finish.
+    if let Ok(meta) = fs::metadata(final_path) {
+        let complete = match expected {
+            Some(exp) if exp > 0 => meta.len() == exp,
+            _ => meta.len() > 0,
+        };
+        if complete {
+            let p = DownloadProgress {
+                job_id: job_id.to_string(),
+                file: file.to_string(),
+                downloaded: meta.len(),
+                total: expected.unwrap_or(meta.len()),
+                percent: 100.0,
+                state: "done".to_string(),
+                error: None,
+                path: Some(final_path.to_string_lossy().to_string()),
+            };
+            emit_progress(app, &p);
+            return Ok(p);
+        }
+    }
+
+    let existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    // A cancelled run may have flushed every byte before the final rename.
+    if existing > 0 {
+        if let Some(exp) = expected {
+            if exp > 0 && existing == exp {
+                fs::rename(part_path, final_path)
+                    .map_err(|e| format!("could not finalize model file: {}", e))?;
+                let _ = crate::gguf::sync_models(app);
+                let p = DownloadProgress {
+                    job_id: job_id.to_string(),
+                    file: file.to_string(),
+                    downloaded: existing,
+                    total: existing,
+                    percent: 100.0,
+                    state: "done".to_string(),
+                    error: None,
+                    path: Some(final_path.to_string_lossy().to_string()),
+                };
+                emit_progress(app, &p);
+                return Ok(p);
+            }
+        }
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .user_agent("guild-foundry-ai/0.1.0")
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| format!("HTTP client failed: {}", e))?;
+    let mut req = client.get(url);
+    if existing > 0 {
+        req = req.header("Range", format!("bytes={}-", existing));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("download request failed: {}", e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HuggingFace returned HTTP {}", status));
+    }
+    let total = expected.unwrap_or_else(|| {
+        resp.content_length()
+            .map(|len| if status.as_u16() == 206 { len + existing } else { len })
+            .unwrap_or(0)
+    });
+    let resuming = existing > 0 && status.as_u16() == 206;
+    let mut downloaded = if resuming { existing } else { 0 };
+    let mut file_handle: File = if resuming {
+        OpenOptions::new()
+            .append(true)
+            .open(part_path)
+            .map_err(|e| format!("cannot open partial file: {}", e))?
+    } else {
+        File::create(part_path).map_err(|e| format!("cannot create partial file: {}", e))?
+    };
+
+    let mut last_emit = Instant::now();
+    emit_progress(
+        app,
+        &DownloadProgress {
+            job_id: job_id.to_string(),
+            file: file.to_string(),
+            downloaded,
+            total,
+            percent: if total > 0 { downloaded as f64 / total as f64 * 100.0 } else { 0.0 },
+            state: "downloading".to_string(),
+            error: None,
+            path: None,
+        },
+    );
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = file_handle.flush();
+            drop(file_handle);
+            let p = DownloadProgress {
+                job_id: job_id.to_string(),
+                file: file.to_string(),
+                downloaded,
+                total,
+                percent: if total > 0 { downloaded as f64 / total as f64 * 100.0 } else { 0.0 },
+                state: "cancelled".to_string(),
+                error: None,
+                path: None,
+            };
+            emit_progress(app, &p);
+            return Ok(p);
+        }
+        let chunk = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("download read failed: {}", e))?;
+        match chunk {
+            Some(bytes) => {
+                file_handle
+                    .write_all(&bytes)
+                    .map_err(|e| format!("write failed: {}", e))?;
+                downloaded += bytes.len() as u64;
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    last_emit = Instant::now();
+                    emit_progress(
+                        app,
+                        &DownloadProgress {
+                            job_id: job_id.to_string(),
+                            file: file.to_string(),
+                            downloaded,
+                            total,
+                            percent: if total > 0 {
+                                (downloaded as f64 / total as f64 * 100.0).min(99.9)
+                            } else {
+                                0.0
+                            },
+                            state: "downloading".to_string(),
+                            error: None,
+                            path: None,
+                        },
+                    );
+                }
+            }
+            None => break,
+        }
+    }
+    file_handle
+        .flush()
+        .map_err(|e| format!("flush failed: {}", e))?;
+    drop(file_handle);
+
+    if let Some(exp) = expected {
+        if exp > 0 && downloaded != exp {
+            let _ = fs::remove_file(part_path);
+            return Err(format!(
+                "size mismatch: expected {} bytes, downloaded {} — partial file removed",
+                exp, downloaded
+            ));
+        }
+    } else if downloaded == 0 || (total > 0 && downloaded != total) {
+        let _ = fs::remove_file(part_path);
+        return Err(format!(
+            "download incomplete: got {} of {} bytes — partial file removed",
+            downloaded, total
+        ));
+    }
+    fs::rename(part_path, final_path)
+        .map_err(|e| format!("could not finalize model file: {}", e))?;
+    let _ = crate::gguf::sync_models(app);
+    let p = DownloadProgress {
+        job_id: job_id.to_string(),
+        file: file.to_string(),
+        downloaded,
+        total: total.max(downloaded),
+        percent: 100.0,
+        state: "done".to_string(),
+        error: None,
+        path: Some(final_path.to_string_lossy().to_string()),
+    };
+    emit_progress(app, &p);
+    Ok(p)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_download_start(
+    app: tauri::AppHandle,
+    url: String,
+    file_name: String,
+    expected_bytes: Option<u64>,
+) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if !url.starts_with("https://huggingface.co/") {
+        return Err("only Hugging Face HTTPS download URLs are allowed".to_string());
+    }
+    let file = safe_gguf_name(&file_name)?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("models")
+        .join("gguf");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create model folder: {}", e))?;
+    let final_path = dir.join(&file);
+    let part_path = dir.join(format!("{}.part", file));
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    cancel_map()
+        .lock()
+        .map_err(|_| "download registry poisoned".to_string())?
+        .insert(job_id.clone(), Arc::clone(&cancel));
+
+    let app_task = app.clone();
+    let jid = job_id.clone();
+    let file_task = file.clone();
+    let expected_task = expected_bytes;
+    tauri::async_runtime::spawn(async move {
+        let result = run_download(
+            &app_task,
+            &jid,
+            &file_task,
+            &url,
+            expected_task,
+            &final_path,
+            &part_path,
+            &cancel,
+        )
+        .await;
+        if let Err(e) = result {
+            emit_progress(
+                &app_task,
+                &DownloadProgress {
+                    job_id: jid.clone(),
+                    file: file_task.clone(),
+                    downloaded: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
+                    total: expected_task.unwrap_or(0),
+                    percent: 0.0,
+                    state: "failed".to_string(),
+                    error: Some(e),
+                    path: None,
+                },
+            );
+        }
+        if let Ok(mut map) = cancel_map().lock() {
+            map.remove(&jid);
+        }
+    });
+    Ok(job_id)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn model_download_cancel(job_id: String) -> Result<(), String> {
+    let map = cancel_map()
+        .lock()
+        .map_err(|_| "download registry poisoned".to_string())?;
+    match map.get(&job_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        None => Err("unknown or already finished download job".to_string()),
+    }
+}
+
+pub fn parse_hf_tree(json: &serde_json::Value, repo: &str) -> Vec<DiscoveredFile> {
+    let Some(arr) = json.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        let kind = entry.get("type").and_then(|v| v.as_str()).unwrap_or("file");
+        if kind != "file" {
+            continue;
+        }
+        let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !path.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        let size = entry
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .or_else(|| entry.pointer("/lfs/size").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        let file = path.rsplit('/').next().unwrap_or(path).to_string();
+        let encoded: Vec<String> = path.split('/').map(urlencode).collect();
+        out.push(DiscoveredFile {
+            repo: repo.to_string(),
+            file,
+            size_bytes: size,
+            url: format!(
+                "https://huggingface.co/{}/resolve/main/{}",
+                repo,
+                encoded.join("/")
+            ),
+        });
+    }
+    out
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_discover_files(repo: String) -> Result<Vec<DiscoveredFile>, String> {
+    let repo = repo.trim();
+    if repo.is_empty()
+        || repo.contains("..")
+        || repo.split('/').count() != 2
+        || !repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
+        return Err("invalid Hugging Face repo id (expected org/name)".to_string());
+    }
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/main?recursive=true",
+        repo
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("HuggingFace request failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HuggingFace returned HTTP {}", resp.status()));
+    }
+    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(parse_hf_tree(&json, repo))
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -554,6 +954,30 @@ mod tests {
                 m.repo
             );
         }
+    }
+
+    #[test]
+    fn parses_hf_tree_and_encodes_file_urls() {
+        let json = serde_json::json!([
+            { "type": "file", "path": "Qwen3-4B-Q4_K_M.gguf", "size": 2500 },
+            { "type": "file", "path": "sub dir/extra file.gguf", "lfs": { "size": 42 } },
+            { "type": "file", "path": "README.md", "size": 10 },
+            { "type": "directory", "path": "splits" }
+        ]);
+        let files = parse_hf_tree(&json, "Qwen/Qwen3-4B-GGUF");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].file, "Qwen3-4B-Q4_K_M.gguf");
+        assert_eq!(files[0].size_bytes, 2500);
+        assert!(files[0].url.ends_with("/resolve/main/Qwen3-4B-Q4_K_M.gguf"));
+        assert_eq!(files[1].size_bytes, 42);
+        assert!(files[1].url.contains("sub%20dir/extra%20file.gguf"));
+    }
+
+    #[test]
+    fn rejects_unsafe_gguf_names() {
+        assert!(safe_gguf_name("../evil.gguf").is_err());
+        assert!(safe_gguf_name("model.bin").is_err());
+        assert_eq!(safe_gguf_name("Qwen3-8B-Q4_K_M.gguf").unwrap(), "Qwen3-8B-Q4_K_M.gguf");
     }
 
     /// Live discover call — proves the HF query shape still works.

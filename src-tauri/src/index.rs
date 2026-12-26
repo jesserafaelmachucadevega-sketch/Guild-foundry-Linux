@@ -241,16 +241,17 @@ pub async fn index_rebuild(
     .await
     .map_err(|e| e.to_string())?;
 
-    let conn = open_db(&app)?;
+    let mut conn = open_db(&app)?;
     migrate_index(&conn)?;
     let now = now_iso();
-    conn.execute(
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "DELETE FROM index_entries WHERE project_root = ?1",
         params![project_root],
     )
     .map_err(|e| e.to_string())?;
     {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "INSERT INTO index_entries
                     (id, project_root, path, kind, name, snippet, lang, indexed_at)
@@ -258,13 +259,14 @@ pub async fn index_rebuild(
             )
             .map_err(|e| e.to_string())?;
         for e in &entries {
-            let _ = stmt.execute(params![
+            stmt.execute(params![
                 e.id, project_root, e.path, e.kind, e.name, e.snippet, e.lang, now
-            ]);
+            ])
+            .map_err(|e| e.to_string())?;
         }
     }
     if !git_head.is_empty() {
-        let _ = conn.execute(
+        tx.execute(
             "INSERT INTO index_entries
                 (id, project_root, path, kind, name, snippet, lang, indexed_at)
              VALUES (?1, ?2, '.git', 'git', ?3, ?4, '', ?5)",
@@ -275,10 +277,11 @@ pub async fn index_rebuild(
                 git_log,
                 now
             ],
-        );
+        )
+        .map_err(|e| e.to_string())?;
     }
-    let entry_count = entries.len() as i64;
-    conn.execute(
+    let entry_count = entries.len() as i64 + if git_head.is_empty() { 0 } else { 1 };
+    tx.execute(
         "INSERT INTO index_projects
             (project_root, file_count, symbol_count, git_head, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -290,6 +293,7 @@ pub async fn index_rebuild(
         params![project_root, file_count, symbol_count, git_head, now],
     )
     .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
 
     Ok(IndexStats {
         project_root,
@@ -415,6 +419,7 @@ pub fn index_watch_start(
         )
         .map_err(|e| e.to_string())?;
 
+    let watch_root = std::path::PathBuf::from(&project_root);
     let app_handle = app.clone();
     // Bridge the blocking notify receiver into an async emitter:
     // a dedicated OS thread owns `rx`, debounces, and forwards events
@@ -435,7 +440,16 @@ pub fn index_watch_start(
                 _ => continue,
             };
             for p in evt.paths {
+                if !p.starts_with(&watch_root) {
+                    continue;
+                }
                 let ps = p.to_string_lossy().to_string();
+                if p.components().any(|c| {
+                    let name = c.as_os_str().to_string_lossy();
+                    name == ".gf" || SKIP_DIRS.iter().any(|d| *d == &*name)
+                }) {
+                    continue;
+                }
                 let now = std::time::Instant::now();
                 if let Some(last) = last_emit.get(&ps) {
                     if now.duration_since(*last).as_millis() < 500 {
@@ -449,7 +463,7 @@ pub fn index_watch_start(
             }
         }
     });
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         while let Some((path, kind)) = fwd_rx.recv().await {
             let _ = app_handle.emit(
                 "index://changed",

@@ -168,8 +168,13 @@ pub async fn git_diff(
     let path_owned;
     if let Some(p) = path.as_ref() {
         // `p` is validated as sandbox-relative by the caller (Phase 6 tools);
-        // here we only refuse absolute paths and traversal.
-        if p.starts_with('/') || p.contains("..") {
+        // here we only refuse absolute paths and parent traversal (a filename
+        // containing ".." like `a..b.ts` is legitimate).
+        if p.starts_with('/')
+            || std::path::Path::new(p)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err("invalid path for git diff".to_string());
         }
         args.push("--");
@@ -238,6 +243,29 @@ pub async fn git_branch(
         });
     }
     Ok(branches)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_stage(
+    project_root: String,
+    path: Option<String>,
+) -> Result<String, String> {
+    let mut owned: Vec<String> = vec!["add".to_string(), "-A".to_string()];
+    if let Some(p) = path.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if p.starts_with('/')
+            || p.starts_with('-')
+            || std::path::Path::new(p)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("invalid path for git stage".to_string());
+        }
+        owned.push("--".to_string());
+        owned.push(p.to_string());
+    }
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    run_git(Path::new(&project_root), &refs).await?;
+    Ok("staged".to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]

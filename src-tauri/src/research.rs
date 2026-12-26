@@ -42,12 +42,30 @@ fn migrate_research(conn: &Connection) -> Result<(), String> {
             stage       TEXT NOT NULL DEFAULT '',
             progress    REAL NOT NULL DEFAULT 0.0,
             results_json TEXT NOT NULL DEFAULT '[]',
+            synthesis   TEXT NOT NULL DEFAULT '',
+            comparisons_json TEXT NOT NULL DEFAULT '[]',
             error       TEXT NOT NULL DEFAULT '',
             started_at  TEXT NOT NULL,
             updated_at  TEXT NOT NULL
         );",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    for (col, ddl) in [
+        ("synthesis", "ALTER TABLE research_jobs ADD COLUMN synthesis TEXT NOT NULL DEFAULT '';"),
+        ("comparisons_json", "ALTER TABLE research_jobs ADD COLUMN comparisons_json TEXT NOT NULL DEFAULT '[]';"),
+    ] {
+        let has: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('research_jobs') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has == 0 {
+            conn.execute_batch(ddl).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,7 +161,7 @@ pub fn research_start(app: tauri::AppHandle, query: String) -> Result<String, St
     }
     let app_handle = app.clone();
     let jid = job_id.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         match run_pipeline(&app_handle, &jid, &q).await {
             Ok(mut s) => {
                 s.state = "done".to_string();
@@ -170,12 +188,15 @@ fn persist_done(app: &tauri::AppHandle, s: &ResearchStatus) {
     if let Ok(conn) = open_db(app) {
         let _ = conn.execute(
             "UPDATE research_jobs SET state = ?1, stage = ?2, progress = ?3,
-                 results_json = ?4, error = ?5, updated_at = ?6 WHERE id = ?7",
+                 results_json = ?4, synthesis = ?5, comparisons_json = ?6, error = ?7, updated_at = ?8
+             WHERE id = ?9",
             params![
                 s.state,
                 s.stage,
                 s.progress,
                 serde_json::to_string(&s.results).unwrap_or_else(|_| "[]".into()),
+                s.synthesis,
+                serde_json::to_string(&s.comparisons).unwrap_or_else(|_| "[]".into()),
                 s.error,
                 now_iso(),
                 s.id
@@ -194,7 +215,7 @@ pub fn research_status(app: tauri::AppHandle, job_id: String) -> Result<Research
     let conn = open_db(&app)?;
     let _ = migrate_research(&conn);
     conn.query_row(
-        "SELECT id, query, state, stage, progress, results_json, error
+        "SELECT id, query, state, stage, progress, results_json, synthesis, comparisons_json, error
          FROM research_jobs WHERE id = ?1",
         params![job_id],
         |row| {
@@ -205,9 +226,9 @@ pub fn research_status(app: tauri::AppHandle, job_id: String) -> Result<Research
                 stage: row.get(3)?,
                 progress: row.get(4)?,
                 results: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
-                synthesis: String::new(),
-                comparisons: Vec::new(),
-                error: row.get(6)?,
+                synthesis: row.get(6)?,
+                comparisons: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+                error: row.get(8)?,
             })
         },
     )

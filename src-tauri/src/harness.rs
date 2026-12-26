@@ -10,7 +10,17 @@
 
 use rusqlite::Connection;
 use serde_json::Value;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
+
+static THREAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn thread_lock() -> Result<MutexGuard<'static, ()>, String> {
+    THREAD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "thread lock poisoned".to_string())
+}
 
 pub const MIGRATION_HARNESS_V4: &str = "
 CREATE TABLE IF NOT EXISTS agent_thread_messages (
@@ -42,8 +52,15 @@ pub fn harness_thread_load(
     app: tauri::AppHandle,
     conversation_id: Option<String>,
 ) -> Result<Vec<Value>, String> {
+    load_thread_unlocked(&app, conversation_id)
+}
+
+fn load_thread_unlocked(
+    app: &tauri::AppHandle,
+    conversation_id: Option<String>,
+) -> Result<Vec<Value>, String> {
     let conv = conversation_id.unwrap_or_else(|| CONVERSATION.to_string());
-    let conn = open_db(&app)?;
+    let conn = open_db(app)?;
     let mut stmt = conn
         .prepare(
             "SELECT data_json FROM agent_thread_messages WHERE conversation_id = ?1 ORDER BY seq ASC",
@@ -69,8 +86,32 @@ pub fn harness_thread_save(
     messages: Vec<Value>,
     conversation_id: Option<String>,
 ) -> Result<usize, String> {
+    let _guard = thread_lock()?;
+    save_thread_unlocked(&app, messages, conversation_id)
+}
+
+/// Serialize thread writes so the desktop's debounced saver and mobile/API
+/// appends cannot clobber each other's read-modify-write.
+pub fn append_thread_messages(
+    app: &tauri::AppHandle,
+    conversation_id: Option<String>,
+    extra: Vec<Value>,
+) -> Result<usize, String> {
+    let _guard = thread_lock()?;
     let conv = conversation_id.unwrap_or_else(|| CONVERSATION.to_string());
-    let mut conn = open_db(&app)?;
+    let existing = load_thread_unlocked(app, Some(conv.clone()))?;
+    let mut merged = existing;
+    merged.extend(extra);
+    save_thread_unlocked(app, merged, Some(conv))
+}
+
+fn save_thread_unlocked(
+    app: &tauri::AppHandle,
+    messages: Vec<Value>,
+    conversation_id: Option<String>,
+) -> Result<usize, String> {
+    let conv = conversation_id.unwrap_or_else(|| CONVERSATION.to_string());
+    let mut conn = open_db(app)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM agent_thread_messages WHERE conversation_id = ?1",
@@ -109,6 +150,7 @@ pub fn harness_thread_clear(
     app: tauri::AppHandle,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
+    let _guard = thread_lock()?;
     let conv = conversation_id.unwrap_or_else(|| CONVERSATION.to_string());
     let conn = open_db(&app)?;
     conn.execute(
