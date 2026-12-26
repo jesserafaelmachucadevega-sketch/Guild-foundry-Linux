@@ -91,7 +91,7 @@ Status: implemented 2026-10-06. **COMPILE-VERIFIED** 2026-10-08 (cargo check + c
 - [x] Model-isolated memory (scopes: conversation/model/agent/project/workspace/global; composite keys; DB+app level enforcement)
 - [x] Async consolidation: dedupe, semantic clustering, stale detection, contradiction detection, importance scoring, pruning
 - [x] Shared knowledge bridge (verified fact vs model claim vs user decision vs inference vs unresolved claim)
-- [x] Project indexing: filenames/symbols/text/code/docs/Git metadata; full-text + semantic + symbol search; file watcher with external-change detection
+- [x] Project indexing: filenames/symbols/text/code/docs/Git metadata; full-text + symbol search; file watcher with external-change detection (semantic project-index search remains keyword/symbol-based — see note in `src-tauri/src/index.rs`; semantic memory search is implemented in `memory.rs`)
 - [x] Web research engine: SEARCH -> COLLECT -> DEDUPLICATE -> EXTRACT -> CITE -> COMPARE -> SYNTHESIZE with provenance
 - [x] Artifact manager: unified artifacts — owned by Phase 8 (no duplication)
 - [x] Live project explorer + conflict management — owned by Phase 4 (no duplication)
@@ -187,5 +187,37 @@ in-process through llama.cpp: every suggestion is one file `gguf_load` can open.
 - [x] Honest sourcing — every entry was verified live against the HuggingFace API (repo exists, not gated, exact filename present, exact byte size). Two candidates were dropped because the API returned 401 (gated) rather than being listed as if they worked. Re-runnable: `cargo test downloads::tests::live_curated_entries_exist -- --ignored`
 - [x] Discover (`model_discover`) — HuggingFace trending GGUF search on demand, gated repos flagged, defensive parsing (missing fields never drop a row); live test included
 - [x] Tests — nvidia CSV parsing (junk lines skipped), meminfo parsing in MB, headroom/fit arithmetic, verdict picking the largest model that genuinely fits, catalog completeness, HF payload parsing
-- [ ] **Next slice:** the downloader itself — resumable fetch with progress events into the model folder, size verification, cancel; then the "Model Download" panel (hardware card, fit-filtered list, one-click get → load)
+- [x] **Next slice (implemented 2026-12-26):** resumable downloader (`model_download_start` with Range resume, `model://download-progress` events, `model_download_cancel`, Content-Length/size verification, `.part` → final rename into the GGUF folder) + `model_discover_files` repo file listing + the **Model Download** panel in Model & API Hub (hardware verdict, fit-filtered curated catalog, one-click get, progress/cancel/resume, Discover repo files).
 
+
+## PHASE 19 — Audit & repair pass (2026-12-26)
+
+Imported from GitHub `main` (`b7b7457`) into `/home/jess/Coding Projects/Guild Foundry Linux`
+and audited end-to-end. Frontend verification in this environment:
+`NODE_ENV=development npm run typecheck` (clean), `npm run build` (Vite production bundle built),
+`python3 scripts/check_ipc.py` (207 commands / 311 invoke sites, all mapped — the checker now also
+validates payload keys against the Rust parameter names and `rename_all` mode).
+Rust was not compiled in this environment (no Rust toolchain / native headers here): run
+`cargo check --all-targets`, `cargo test`, `cargo clippy --all-targets` on the target machine.
+
+### Fixed in this pass
+
+- IPC: all Phase 8 build/artifact/template commands now use `rename_all = "snake_case"` (the UI sends snake_case); `model_download_cancel` likewise.
+- Terminal: reaper no longer holds the child mutex across `wait()` (kill works); `term_kill` takes the child safely; shells/env wrappers blocked by basename; cwd system-directory guard; POSIX rlimits (core=0, file size 1 GiB, CPU ceiling) added via `libc`; `term_output` UI now consumes `Vec<String>`.
+- Workspace: dangling-symlink sandbox escape fixed; root guard canonicalizes symlinks; snapshot restore preserves `.git`/dependency dirs and snapshots skip them; snapshot ids must be UUIDs; empty-path delete/move rejected; agent file writes are now checkpointed + audited.
+- Security: unsupported look-ahead removed from the command classifier regex (including `rm -fr /` classification); prompt-injection wrapper neutralizes both opening and closing block tags; audit/agents/providers/scheduler SQLite opens set `busy_timeout`.
+- CalDAV/Twilio/web/email: event href restricted to the configured collection host/path (stops credential exfiltration); attendees preserved on update; Twilio call SIDs validated, newest recording picked, recording path escaped; `web.fetch` timeout covers body read; SMTP picks SMTPS (465) vs STARTTLS by port; Fal handshake reports honest "unverified".
+- MCP: client-wide timeout removed (per-request/SSE deadlines applied), protocol version negotiated/checked, OAuth access tokens refreshed with stored refresh token, removed servers drop orphaned tools/metadata, `bearer_present` read from keyring, disabled tools enforced, temporal-permission schema ensured on open, migration version stamped after DDL, grant precedence tool-specific first, test/connect paginate tools, resources/prompts reuse warm stdio sessions, registry/permission domains aligned (`interaction` added; web/build mapped consistently).
+- Tools executor: invalid arguments now return a logged `ToolResult` with `code: "bad_args"` instead of aborting IPC; tools.enabled toggles enforced in handshake + execute; permission domains aligned.
+- Memory/index/research: consolidation is async + transactional, dedupe fingerprint includes `version`, semantic search filters by embedding `model_path`; index rebuild is transactional + reports git entry in stats, watcher filters skipped dirs, external-change events surfaced in IndexPanel; research synthesis/comparisons persisted across restarts.
+- Harness/mobile: thread saves serialized with an append API (mobile vs desktop no longer clobber); research/index/build `tokio::spawn` calls moved to `tauri::async_runtime::spawn`.
+- Downloads (Phase 18): resumable downloader + progress events + cancel + verification + repo file discovery, and the Model Download panel in Model & API Hub.
+- Frontend runtime bugs: stream cancel now settles the tool loop (with a `cancelled` status); auto-approved read tools resume correctly (running ref instead of stale state); builder runs survive tab switches and ApprovalGate re-queries pending approvals; Conference Room cancels streams on unmount; crash recovery snapshots are written by agent/builder runs and Resume/Roll Back/Discard act; provider header badge reads the boolean correctly and refreshes; terminal classifier + output types fixed; builder prompts read the keys Settings saves; chat Fork branches the thread; context engine wired into history; last provider/model restored; checklist/slider artifacts submit; updater install calls the real install command; local Whisper/Kokoro can be cleared to fall back to cloud; Git panel can Stage/Stage all and survives an empty repo; MCP transport label + resources/prompts shapes fixed; voice component cleans up the mic and falls back to cloud STT; several listener/timer leaks fixed.
+
+### Remaining honest limitations
+
+- Rust compile/test/clippy must be run on the target machine (not available in this sandbox).
+- GGUF KV-context reuse is unavailable in the pinned llama-cpp-2 binding (per-request contexts are allocated/freed correctly).
+- Project index semantic search is not implemented (keyword + symbol ranking only); semantic memory search is implemented.
+- Live acceptance walkthrough (`docs/ACCEPTANCE-RUN.md`) still needs the user, provider keys, and a real MCP server.
+- Hosted MCP template URLs and Google/Outlook native calendar remain delegated to MCP connectors (documented in the UI).
