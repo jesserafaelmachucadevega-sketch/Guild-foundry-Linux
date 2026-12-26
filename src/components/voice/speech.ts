@@ -5,8 +5,19 @@ const SPEECH_KEY = 'media.speech_enabled';
 
 let currentAudio: HTMLAudioElement | null = null;
 let currentDone: (() => void) | null = null;
+let speechGen = 0;
+
+type SpeechListener = (on: boolean) => void;
+const speechListeners = new Set<SpeechListener>();
+export function onSpeechToggle(fn: SpeechListener): () => void {
+  speechListeners.add(fn);
+  return () => {
+    speechListeners.delete(fn);
+  };
+}
 
 export function stopSpeech() {
+  speechGen += 1;
   if (currentAudio) {
     currentAudio.pause();
     currentAudio.src = '';
@@ -33,6 +44,7 @@ export async function setSpeechEnabled(on: boolean): Promise<void> {
     /* settings unavailable — keep in-memory default */
   }
   if (!on) stopSpeech();
+  speechListeners.forEach((fn) => fn(on));
 }
 
 /** Convert a recorded blob to 16 kHz mono Float32 (whisper's input format). */
@@ -82,26 +94,32 @@ export async function speakText(text: string): Promise<void> {
   const clean = text.replace(/```[\s\S]*?```/g, ' code block ').replace(/[#*_`>|]/g, '').trim();
   if (!clean) return;
   stopSpeech();
+  const myGen = speechGen;
   const path = await invoke<string>('media_speak_text', { text: clean.slice(0, 5000) });
+  // If user muted or started another utterance while synthesis was in flight, abort silently.
+  if (myGen !== speechGen) return;
   await new Promise<void>((resolve, reject) => {
     const audio = new Audio(convertFileSrc(path));
     currentAudio = audio;
     currentDone = resolve;
-    audio.onended = () => {
+    const cleanup = () => {
       if (currentAudio === audio) {
         currentAudio = null;
         currentDone = null;
       }
+    };
+    audio.onended = () => {
+      cleanup();
       resolve();
     };
     audio.onerror = () => {
-      if (currentAudio === audio) {
-        currentAudio = null;
-        currentDone = null;
-      }
+      cleanup();
       reject(new Error('audio playback failed'));
     };
-    void audio.play().catch(reject);
+    void audio.play().catch((err) => {
+      cleanup();
+      reject(err);
+    });
   });
 }
 
@@ -115,7 +133,13 @@ export async function startMicRecording(): Promise<{
 }> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  let rec: MediaRecorder;
+  try {
+    rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw e;
+  }
   const chunks: Blob[] = [];
   let cancelled = false;
   rec.ondataavailable = (e) => {
@@ -161,7 +185,10 @@ export async function startMicRecording(): Promise<{
         }
       })();
     };
-    rec.onerror = () => reject(new Error('recording failed'));
+    rec.onerror = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      reject(new Error('recording failed'));
+    };
   });
   rec.start();
   return {

@@ -103,6 +103,7 @@
 }
 
 .agent-media {
+  position: relative;
   margin: 0;
   border: 1px solid var(--gf-border);
   background: var(--gf-panel);

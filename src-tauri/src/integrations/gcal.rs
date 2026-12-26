@@ -562,10 +562,30 @@ pub fn gcal_status(app: tauri::AppHandle) -> Result<Value, String> {
     }))
 }
 
+static CONNECT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONNECT_ABORT: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> = OnceLock::new();
+
+fn abort_slot() -> &'static Mutex<Option<tauri::async_runtime::JoinHandle<()>>> {
+    CONNECT_ABORT.get_or_init(|| Mutex::new(None))
+}
+
+fn cancel_pending_connect() {
+    CONNECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut h) = abort_slot().lock() {
+        if let Some(handle) = h.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Binds the loopback listener, opens the browser, and completes the exchange
 /// in the background; poll `gcal_status` for the outcome.
 #[tauri::command]
 pub async fn gcal_connect(app: tauri::AppHandle) -> Result<Value, String> {
+    // Cancel any previous in-flight connect attempt so it can't clobber state.
+    cancel_pending_connect();
+    let gen = CONNECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
     let (id, _secret) = client_creds(&app)?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("cannot open the loopback listener: {}", e))?;
@@ -587,40 +607,83 @@ pub async fn gcal_connect(app: tauri::AppHandle) -> Result<Value, String> {
 
     let app2 = app.clone();
     let client_id = id.clone();
-    tauri::async_runtime::spawn(async move {
+    let handle = tauri::async_runtime::spawn(async move {
         let result: Result<(), String> = async {
             let code = wait_for_code(listener, &state).await?;
+            if CONNECT_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Ok(());
+            }
             exchange_code(&app2, &client_id, &pkce.verifier, &redirect, &code).await?;
             let n = list_calendars(&app2)
                 .await
                 .ok()
                 .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
                 .unwrap_or(0) as usize;
-            if let Ok(mut st) = status_slot().lock() {
-                *st = ConnectStatus {
-                    phase: Phase::Connected,
-                    calendars: n,
-                };
+            if CONNECT_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                if let Ok(mut st) = status_slot().lock() {
+                    *st = ConnectStatus {
+                        phase: Phase::Connected,
+                        calendars: n,
+                    };
+                }
             }
             Ok(())
         }
         .await;
         if let Err(e) = result {
-            if let Ok(mut st) = status_slot().lock() {
-                *st = ConnectStatus {
-                    phase: Phase::Failed(e),
-                    calendars: 0,
-                };
+            if CONNECT_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                if let Ok(mut st) = status_slot().lock() {
+                    *st = ConnectStatus {
+                        phase: Phase::Failed(e),
+                        calendars: 0,
+                    };
+                }
             }
         }
     });
+    if let Ok(mut slot) = abort_slot().lock() {
+        *slot = Some(handle);
+    }
 
     Ok(json!({ "auth_url": auth_url, "port": port }))
 }
 
 #[tauri::command]
+pub fn gcal_cancel_connect() -> Result<(), String> {
+    cancel_pending_connect();
+    if let Ok(mut st) = status_slot().lock() {
+        if matches!(st.phase, Phase::Waiting) {
+            *st = ConnectStatus {
+                phase: Phase::Idle,
+                calendars: 0,
+            };
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn gcal_disconnect(app: tauri::AppHandle) -> Result<(), String> {
+    cancel_pending_connect();
     let _ = crate::secrets::secret_delete(app, REFRESH_KEY.to_string());
+    if let Ok(mut slot) = access_slot().lock() {
+        *slot = None;
+    }
+    if let Ok(mut st) = status_slot().lock() {
+        *st = ConnectStatus {
+            phase: Phase::Idle,
+            calendars: 0,
+        };
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn gcal_clear_client(app: tauri::AppHandle) -> Result<(), String> {
+    cancel_pending_connect();
+    let _ = crate::secrets::secret_delete(app.clone(), REFRESH_KEY.to_string());
+    let _ = crate::secrets::secret_delete(app.clone(), SECRET_KEY.to_string());
+    let _ = crate::settings::settings_set(app, CLIENT_ID_KEY.to_string(), json!(""));
     if let Ok(mut slot) = access_slot().lock() {
         *slot = None;
     }

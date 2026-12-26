@@ -117,6 +117,23 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
 
   useEffect(() => {
     if (!desktop) return;
+    // Reattach any active in-flight downloads after switching tabs so progress
+    // bars and Cancel buttons are never orphaned.
+    void invoke<DownloadProgress[]>('model_download_list')
+      .then((active) => {
+        if (!Array.isArray(active) || active.length === 0) return;
+        setProgress((prev) => {
+          const next = { ...prev };
+          for (const p of active) next[p.job_id] = p;
+          return next;
+        });
+        setJobs((prev) => {
+          const next = { ...prev };
+          for (const p of active) next[p.file] = p.job_id;
+          return next;
+        });
+      })
+      .catch(() => undefined);
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     void (async () => {
@@ -125,6 +142,7 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
         const u = await listen<DownloadProgress>('model://download-progress', (e) => {
           const p = e.payload;
           setProgress((prev) => ({ ...prev, [p.job_id]: p }));
+          setJobs((prev) => ({ ...prev, [p.file]: p.job_id }));
           if (p.state === 'done') {
             onToast(`Downloaded ${p.file} — open Local Models to load it`);
             void invoke('gguf_scan').catch(() => undefined);
@@ -154,7 +172,7 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
           file_name: fileName,
           expected_bytes: expectedBytes && expectedBytes > 0 ? Math.round(expectedBytes) : null,
         });
-        setJobs((prev) => ({ ...prev, [key]: jobId }));
+        setJobs((prev) => ({ ...prev, [key]: jobId, [fileName]: jobId }));
         setProgress((prev) => ({
           ...prev,
           [jobId]: {
@@ -212,8 +230,29 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
     }
   };
 
-  const renderDownloadState = (key: string, retry: () => void) => {
-    const jid = jobs[key];
+  const discardPartial = async (fileName: string, jid: string) => {
+    try {
+      await invoke('model_download_delete', { path_or_file: `${fileName}.part` });
+      setJobs((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(next)) {
+          if (v === jid) delete next[k];
+        }
+        return next;
+      });
+      setProgress((prev) => {
+        const next = { ...prev };
+        delete next[jid];
+        return next;
+      });
+      onToast(`Discarded partial file for ${fileName}`);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const renderDownloadState = (key: string, fileName: string, retry: () => void) => {
+    const jid = jobs[key] ?? jobs[fileName];
     const p = jid ? progress[jid] : undefined;
     if (!p) return null;
     return (
@@ -259,10 +298,13 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
           </div>
         )}
         {p.state === 'cancelled' && (
-          <div className="gf-row" style={{ gap: 6, fontSize: 11 }}>
+          <div className="gf-row" style={{ gap: 6, fontSize: 11, flexWrap: 'wrap' }}>
             <span className="gf-muted">Cancelled — partial file kept for resume.</span>
             <button className="gf-btn gf-btn-sm" onClick={retry}>
               Resume
+            </button>
+            <button className="gf-btn gf-btn-sm" onClick={() => void discardPartial(fileName, p.job_id)}>
+              Discard partial
             </button>
           </div>
         )}
@@ -271,6 +313,9 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
             <span style={{ color: 'var(--gf-danger)' }}>{p.error ?? 'download failed'}</span>
             <button className="gf-btn gf-btn-sm" onClick={retry}>
               Retry
+            </button>
+            <button className="gf-btn gf-btn-sm" onClick={() => void discardPartial(fileName, p.job_id)}>
+              Discard partial
             </button>
           </div>
         )}
@@ -353,7 +398,7 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
                 {m.repo} / {m.file}
               </span>
             </div>
-            {renderDownloadState(key, retry) ?? (
+            {renderDownloadState(key, m.file, retry) ?? (
               <button className="gf-btn primary gf-btn-sm" onClick={retry}>
                 {m.fits ? 'Download' : 'Download anyway'}
               </button>
@@ -414,7 +459,7 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
                     <span className="gf-muted" style={{ fontSize: 11 }}>
                       {f.size_bytes > 0 ? fmtGB(f.size_bytes) : 'size unknown'}
                     </span>
-                    {renderDownloadState(key, retry) ?? (
+                    {renderDownloadState(key, f.file, retry) ?? (
                       <button className="gf-btn gf-btn-sm" onClick={retry}>
                         Download
                       </button>

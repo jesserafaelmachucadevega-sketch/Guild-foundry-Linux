@@ -45,9 +45,10 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
 
 /// Component names that are never addressable, even inside the sandbox.
-/// Protects SSH keys, GPG material, cloud credentials, browser profiles.
+/// Protects SSH keys, GPG material, cloud credentials, browser profiles,
+/// and internal Guild Foundry audit/checkpoint metadata (`.gf`).
 const DENIED_COMPONENTS: &[&str] = &[
-    ".ssh", ".gnupg", ".aws", ".pki", ".mozilla", "id_rsa", "id_ed25519",
+    ".ssh", ".gnupg", ".aws", ".pki", ".mozilla", "id_rsa", "id_ed25519", ".gf",
 ];
 
 // ---------------------------------------------------------------------------
@@ -75,6 +76,7 @@ pub(crate) fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, Strin
     if rel_path.is_absolute() {
         return Err("absolute paths are not allowed inside the project sandbox".to_string());
     }
+    let mut prev_git = false;
     for component in rel_path.components() {
         match component {
             Component::CurDir => {}
@@ -83,6 +85,10 @@ pub(crate) fn resolve_sandboxed(root: &Path, rel: &str) -> Result<PathBuf, Strin
                 if DENIED_COMPONENTS.contains(&name.as_ref()) {
                     return Err(format!("path component '{}' is denied by sandbox policy", name));
                 }
+                if prev_git && matches!(name.as_ref(), "hooks" | "config") {
+                    return Err(format!("modifying '.git/{}' is denied by sandbox policy", name));
+                }
+                prev_git = name.as_ref() == ".git";
             }
             _ => {
                 return Err(format!(
@@ -977,7 +983,17 @@ pub fn ws_create(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn ws_delete(
+pub async fn ws_delete(
+    app: tauri::AppHandle,
+    project_root: String,
+    rel: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ws_delete_blocking(app, project_root, rel))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn ws_delete_blocking(
     app: tauri::AppHandle,
     project_root: String,
     rel: String,
@@ -987,15 +1003,23 @@ pub fn ws_delete(
         return Err("refusing to delete the project root".to_string());
     }
     let path = resolve_sandboxed(&root, &rel)?;
-    if path == canonical_root(&root)? {
+    let canon_root = canonical_root(&root)?;
+    if path == canon_root {
         return Err("refusing to delete the project root".to_string());
     }
-    if !path.exists() && fs::symlink_metadata(&path).is_err() {
+    // Check raw joined path for symlink so deleting a symlink unlinks the link
+    // rather than deleting the target directory via remove_dir_all.
+    let raw_path = canon_root.join(&rel);
+    let raw_meta = fs::symlink_metadata(&raw_path);
+    let is_symlink = raw_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    if !is_symlink && !path.exists() && fs::symlink_metadata(&path).is_err() {
         return Err("path does not exist".to_string());
     }
     // Auto-checkpoint before any destructive delete.
     snapshot_create(&root, &format!("auto: before delete {}", rel))?;
-    if path.is_dir() {
+    if is_symlink {
+        fs::remove_file(&raw_path).map_err(|e| format!("cannot unlink symlink: {}", e))?;
+    } else if path.is_dir() {
         fs::remove_dir_all(&path).map_err(|e| format!("cannot delete directory: {}", e))?;
     } else {
         fs::remove_file(&path).map_err(|e| format!("cannot delete file: {}", e))?;
@@ -1016,6 +1040,9 @@ pub fn ws_rename(
     let trimmed = new_name.trim();
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed == "." || trimmed == ".." {
         return Err("new name must be a plain file name".to_string());
+    }
+    if DENIED_COMPONENTS.contains(&trimmed) {
+        return Err(format!("name '{}' is denied by sandbox policy", trimmed));
     }
     let parent = src.parent().ok_or("cannot determine parent")?.to_path_buf();
     // Canonicalize the existing parent (it exists) and ensure it is inside
@@ -1219,7 +1246,19 @@ pub struct SnapshotChange {
 
 /// Compare: diff a snapshot against the current working tree.
 #[tauri::command(rename_all = "snake_case")]
-pub fn ws_checkpoint_diff(
+pub async fn ws_checkpoint_diff(
+    app: tauri::AppHandle,
+    project_root: String,
+    snapshot_id: String,
+) -> Result<Vec<SnapshotChange>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ws_checkpoint_diff_blocking(app, project_root, snapshot_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn ws_checkpoint_diff_blocking(
     app: tauri::AppHandle,
     project_root: String,
     snapshot_id: String,
@@ -1245,11 +1284,15 @@ pub fn ws_checkpoint_diff(
             snap_files.insert(rel.to_string_lossy().to_string(), sha256_of(path));
         }
     }
-    // rel -> sha256 for current tree.
+    // rel -> sha256 for current tree (skipping the same VCS/build/dep dirs as snapshots).
     let mut live_files: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for entry in WalkDir::new(&canonical)
         .min_depth(1)
         .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !SNAPSHOT_SKIP_DIRS.contains(&name.as_ref()) && !is_gf_path(e.path(), &canonical)
+        })
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
@@ -1285,6 +1328,23 @@ pub fn ws_checkpoint_diff(
     }
     changes.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(changes)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ws_checkpoint_delete(
+    app: tauri::AppHandle,
+    project_root: String,
+    snapshot_id: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = effective_root(&app, &project_root)?;
+        let snap = snapshot_dir(&root, &snapshot_id)?;
+        fs::remove_dir_all(&snap).map_err(|e| format!("cannot delete checkpoint: {}", e))?;
+        audit(&root, "checkpoint_delete", &snapshot_id, "");
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command(rename_all = "snake_case")]

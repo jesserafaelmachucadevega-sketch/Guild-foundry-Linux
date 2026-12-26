@@ -56,7 +56,7 @@ export function BuilderHub({ onToast }: Props): React.ReactElement {
               minHeight: 0,
             }}
           >
-            <BuilderStudio />
+            <BuilderStudio selectedRunId={selectedRunId} />
           </div>
           {tab === 'runs' && (
             <div className="gf-pane" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>

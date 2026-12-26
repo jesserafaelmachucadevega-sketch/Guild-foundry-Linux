@@ -6,7 +6,7 @@
 // price they trust.
 
 import React, { useEffect, useState } from 'react';
-import { invoke } from '../../lib/api';
+import { invoke, isDesktop } from '../../lib/api';
 
 interface UsageRow {
   day: string;
@@ -53,15 +53,21 @@ export function CostPanel({ onToast }: { onToast: (msg: string) => void }): Reac
   const [inPrice, setInPrice] = useState('');
   const [outPrice, setOutPrice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [providerNames, setProviderNames] = useState<Record<string, string>>({});
 
   const refresh = async (d: number = days): Promise<void> => {
+    if (!isDesktop()) return;
     try {
-      const [s, p] = await Promise.all([
+      const [s, p, ps] = await Promise.all([
         invoke<Summary>('cost_summary', { days: d }),
         invoke<PriceRow[]>('cost_prices'),
+        invoke<Array<{ id: string; name: string }>>('provider_list').catch(() => []),
       ]);
       setSum(s);
       setPrices(p ?? []);
+      const names: Record<string, string> = {};
+      for (const prov of ps ?? []) names[prov.id] = prov.name;
+      setProviderNames(names);
     } catch (e) {
       onToast(errText(e));
     }
@@ -128,6 +134,16 @@ export function CostPanel({ onToast }: { onToast: (msg: string) => void }): Reac
     }
   };
 
+  if (!isDesktop()) {
+    return (
+      <div className="gf-pane" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
+        <div className="gf-pwa-notice">
+          Usage &amp; cost history is stored locally on desktop. <strong>Desktop Capability Required.</strong>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="gf-pane" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
       <div className="gf-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
@@ -181,7 +197,7 @@ export function CostPanel({ onToast }: { onToast: (msg: string) => void }): Reac
         {(sum?.rows ?? []).map((r, idx) => (
           <React.Fragment key={`${r.day}:${r.providerId}:${r.model}:${idx}`}>
             <span style={cellStyle}>{r.day}</span>
-            <span style={cellStyle}>{r.providerId}</span>
+            <span style={cellStyle} title={r.providerId}>{providerNames[r.providerId] ?? r.providerId}</span>
             <span style={cellStyle} title={r.model}>
               {r.model}
               {!r.priced && ' *'}

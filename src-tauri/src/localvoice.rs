@@ -72,11 +72,14 @@ fn transcribe(app: &tauri::AppHandle, samples: &[f32]) -> Result<String, String>
     let tmp = std::env::temp_dir().join(format!("gfa-whisper-{}.pcm", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
 
-    // Hard ceiling: a wedged or corrupt model must not hang the tool call
-    // forever — and if it did, the temp PCM file would leak with it.
+    // Hard ceiling + background pipe draining so verbose whisper.cpp logs can
+    // never deadlock on a full 64 KiB OS pipe buffer.
     let spawn = Command::new(&helper)
         .arg(&model)
         .arg(&tmp)
+        .env_clear()
+        .envs(crate::terminal::sanitized_env())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn();
@@ -87,11 +90,25 @@ fn transcribe(app: &tauri::AppHandle, samples: &[f32]) -> Result<String, String>
             return Err(format!("failed to run whisper-helper: {}", e));
         }
     };
+    let out_t = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+            buf
+        })
+    });
+    let err_t = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+            buf
+        })
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let out = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => break child.wait_with_output().map_err(|e| e.to_string())?,
-            None => {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -103,15 +120,23 @@ fn transcribe(app: &tauri::AppHandle, samples: &[f32]) -> Result<String, String>
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
         }
     };
+    let stdout_bytes = out_t.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = err_t.and_then(|h| h.join().ok()).unwrap_or_default();
     let _ = std::fs::remove_file(&tmp);
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes);
         let snippet: String = err.trim().chars().take(300).collect();
         return Err(format!("local transcription failed: {}", snippet));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
 }
 
 /// Transcribe raw 16 kHz mono f32 PCM (little-endian bytes, base64-encoded).
@@ -415,7 +440,11 @@ pub fn synthesize(
         .arg("--speed=1.0")
         .arg(format!("--num-threads={}", threads))
         .arg(format!("--output-filename={}", wav.display()))
+        .arg("--")
         .arg(text)
+        .env_clear()
+        .envs(crate::terminal::sanitized_env())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn();
@@ -423,13 +452,27 @@ pub fn synthesize(
         Ok(c) => c,
         Err(e) => return Err(format!("failed to run the offline speech engine: {}", e)),
     };
+    let out_t = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+            buf
+        })
+    });
+    let err_t = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+            buf
+        })
+    });
     // Same deadline discipline as whisper-helper: a wedged engine must never
     // hang the request, and a failed run must not leave a partial file.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let out = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => break child.wait_with_output().map_err(|e| e.to_string())?,
-            None => {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -438,11 +481,19 @@ pub fn synthesize(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&wav);
+                return Err(e.to_string());
+            }
         }
     };
-    if !out.status.success() {
+    let _stdout_bytes = out_t.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = err_t.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
         let _ = std::fs::remove_file(&wav);
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = String::from_utf8_lossy(&stderr_bytes);
         let snippet: String = err.trim().chars().take(300).collect();
         return Err(format!("offline speech generation failed: {}", snippet));
     }

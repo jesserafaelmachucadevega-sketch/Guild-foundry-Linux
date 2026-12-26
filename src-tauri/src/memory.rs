@@ -52,6 +52,7 @@ pub fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let conn = Connection::open(dir.join("guild-foundry-ai.db")).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     for alter in [
         "ALTER TABLE memories ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE memories ADD COLUMN claim_type TEXT NOT NULL DEFAULT 'unresolved'",
@@ -882,4 +883,30 @@ pub fn memory_synthesize(
         }
     }
     Ok(view)
+}
+
+/// Delete a memory entry and its cached embedding vector.
+#[tauri::command(rename_all = "snake_case")]
+pub fn memory_delete(
+    app: tauri::AppHandle,
+    provider_id: String,
+    model_name: String,
+    version: String,
+    scope: String,
+    key: String,
+) -> Result<bool, String> {
+    let conn = open_db(&app)?;
+    let n = conn
+        .execute(
+            "DELETE FROM memories
+             WHERE provider_id = ?1 AND model_id = ?2 AND version = ?3 AND scope = ?4 AND key = ?5",
+            params![provider_id, model_name, version, scope, key],
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = conn.execute(
+        "DELETE FROM memory_embeddings
+         WHERE provider_id = ?1 AND model_id = ?2 AND version = ?3 AND scope = ?4 AND key = ?5",
+        params![provider_id, model_name, version, scope, key],
+    );
+    Ok(n > 0)
 }

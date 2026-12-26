@@ -27,6 +27,8 @@
     "dev": "vite",
     "tauri": "tauri",
     "tauri:build": "tauri build --config src-tauri/tauri.bundle.conf.json",
+    "tauri:build:vulkan": "tauri build --config src-tauri/tauri.bundle.conf.json -- --features vulkan",
+    "tauri:build:cuda": "tauri build --config src-tauri/tauri.bundle.conf.json -- --features cuda",
     "tauri:dev": "tauri dev",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check:ipc": "python3 scripts/check_ipc.py",

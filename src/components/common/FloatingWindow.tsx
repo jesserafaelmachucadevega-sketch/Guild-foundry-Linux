@@ -34,8 +34,22 @@ function defaultBounds(): Bounds {
   };
 }
 
+function clampBounds(b: Bounds): Bounds {
+  const maxW = Math.max(320, window.innerWidth - 24);
+  const maxH = Math.max(240, window.innerHeight - 64);
+  const w = Math.max(320, Math.min(maxW, b.w));
+  const h = Math.max(240, Math.min(maxH, b.h));
+  return {
+    x: Math.max(0, Math.min(window.innerWidth - 140, b.x)),
+    y: Math.max(0, Math.min(window.innerHeight - 44, b.y)),
+    w,
+    h,
+  };
+}
+
 export function FloatingShell({ floating, onClose, title, storageKey, children }: Props): React.ReactElement {
   const [bounds, setBounds] = useState<Bounds | null>(null);
+  const boundsRef = useRef<Bounds | null>(null);
   const [minimized, setMinimized] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const dragRef = useRef<{ dx: number; dy: number } | null>(null);
@@ -44,24 +58,44 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
   const storageId = `ui.float.${storageKey}`;
 
   useEffect(() => {
-    if (!floating) return;
+    boundsRef.current = bounds;
+  }, [bounds]);
+
+  useEffect(() => {
+    if (!floating) {
+      setMinimized(false);
+      setMaximized(false);
+      return;
+    }
     let live = true;
     void invoke<Partial<Bounds> | null>('settings_get', { key: storageId })
       .then((v) => {
         if (!live || !v || typeof v !== 'object') return;
         const base = defaultBounds();
-        setBounds({
-          x: typeof v.x === 'number' ? v.x : base.x,
-          y: typeof v.y === 'number' ? v.y : base.y,
-          w: typeof v.w === 'number' ? Math.max(320, v.w) : base.w,
-          h: typeof v.h === 'number' ? Math.max(240, v.h) : base.h,
-        });
+        setBounds(
+          clampBounds({
+            x: typeof v.x === 'number' ? v.x : base.x,
+            y: typeof v.y === 'number' ? v.y : base.y,
+            w: typeof v.w === 'number' ? Math.max(320, v.w) : base.w,
+            h: typeof v.h === 'number' ? Math.max(240, v.h) : base.h,
+          }),
+        );
       })
       .catch(() => undefined);
+    const onResize = () => {
+      setBounds((prev) => (prev ? clampBounds(prev) : prev));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKey);
     return () => {
       live = false;
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKey);
     };
-  }, [floating, storageId]);
+  }, [floating, storageId, onClose]);
 
   const persist = useCallback(
     (b: Bounds) => {
@@ -71,8 +105,9 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
   );
 
   const onHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if ((e.target as HTMLElement).closest('button')) return;
     if (maximized) return;
-    const b = bounds ?? defaultBounds();
+    const b = boundsRef.current ?? defaultBounds();
     dragRef.current = { dx: e.clientX - b.x, dy: e.clientY - b.y };
     e.currentTarget.setPointerCapture(e.pointerId);
   };
@@ -93,14 +128,11 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
   const onHeaderPointerUp = (): void => {
     if (!dragRef.current) return;
     dragRef.current = null;
-    setBounds((prev) => {
-      if (prev) persist(prev);
-      return prev;
-    });
+    if (boundsRef.current) persist(boundsRef.current);
   };
 
   const onResizePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
-    const b = bounds ?? defaultBounds();
+    const b = boundsRef.current ?? defaultBounds();
     sizeRef.current = { sw: b.x + b.w - e.clientX, sh: b.y + b.h - e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
     e.stopPropagation();
@@ -122,10 +154,7 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
   const onResizePointerUp = (): void => {
     if (!sizeRef.current) return;
     sizeRef.current = null;
-    setBounds((prev) => {
-      if (prev) persist(prev);
-      return prev;
-    });
+    if (boundsRef.current) persist(boundsRef.current);
   };
 
   if (!floating) {
@@ -133,9 +162,11 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
   }
 
   const b = bounds ?? defaultBounds();
-  const style: React.CSSProperties = maximized
-    ? { left: 16, top: 56, width: window.innerWidth - 32, height: window.innerHeight - 72 }
-    : { left: b.x, top: b.y, width: b.w, height: minimized ? 38 : b.h };
+  const style: React.CSSProperties = minimized
+    ? { left: maximized ? 16 : b.x, top: maximized ? 56 : b.y, width: maximized ? window.innerWidth - 32 : b.w, height: 38 }
+    : maximized
+      ? { left: 16, top: 56, width: window.innerWidth - 32, height: window.innerHeight - 72 }
+      : { left: b.x, top: b.y, width: b.w, height: b.h };
 
   return (
     <div className="agent-window" style={style}>
@@ -144,13 +175,20 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
         onPointerDown={onHeaderPointerDown}
         onPointerMove={onHeaderPointerMove}
         onPointerUp={onHeaderPointerUp}
+        onPointerCancel={onHeaderPointerUp}
       >
         <span>{title}</span>
-        <div className="agent-window-controls">
+        <div className="agent-window-controls" onPointerDown={(e) => e.stopPropagation()}>
           <button onClick={() => setMinimized((m) => !m)} title={minimized ? 'Restore' : 'Minimize'}>
             {minimized ? '▢' : '–'}
           </button>
-          <button onClick={() => setMaximized((m) => !m)} title={maximized ? 'Restore size' : 'Maximize'}>
+          <button
+            onClick={() => {
+              setMinimized(false);
+              setMaximized((m) => !m);
+            }}
+            title={maximized ? 'Restore size' : 'Maximize'}
+          >
             {maximized ? '❐' : '□'}
           </button>
           <button onClick={onClose} title="Dock back into the page">
@@ -169,6 +207,7 @@ export function FloatingShell({ floating, onClose, title, storageKey, children }
           onPointerDown={onResizePointerDown}
           onPointerMove={onResizePointerMove}
           onPointerUp={onResizePointerUp}
+          onPointerCancel={onResizePointerUp}
         />
       )}
     </div>

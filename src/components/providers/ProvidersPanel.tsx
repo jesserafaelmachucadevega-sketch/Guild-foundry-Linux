@@ -21,18 +21,20 @@ import { PROVIDER_TEMPLATES, type ProviderTemplate } from '../../lib/providerTem
 
 const KINDS: { id: ProviderKind; label: string; baseHint: string; needsKey: boolean }[] = [
   { id: 'openai', label: 'OpenAI', baseHint: 'https://api.openai.com/v1', needsKey: true },
-  { id: 'openai-compatible', label: 'OpenAI-compatible', baseHint: 'https://your-host/v1', needsKey: true },
+  { id: 'openai-compatible', label: 'OpenAI-compatible', baseHint: 'https://your-host/v1', needsKey: false },
+  { id: 'azure-openai', label: 'Azure OpenAI (api-key)', baseHint: 'https://YOUR-RESOURCE.openai.azure.com/openai/v1', needsKey: true },
   { id: 'anthropic', label: 'Anthropic', baseHint: 'https://api.anthropic.com', needsKey: true },
   { id: 'google', label: 'Google AI', baseHint: 'https://generativelanguage.googleapis.com/v1beta', needsKey: true },
   { id: 'openrouter', label: 'OpenRouter', baseHint: 'https://openrouter.ai/api/v1', needsKey: true },
   { id: 'ollama', label: 'Local (Ollama-style)', baseHint: 'http://localhost:11434', needsKey: false },
   { id: 'command-code', label: 'Command Code (coding only)', baseHint: '—', needsKey: false },
-  { id: 'custom', label: 'Custom endpoint', baseHint: 'https://your-host/v1', needsKey: true },
+  { id: 'custom', label: 'Custom endpoint', baseHint: 'https://your-host/v1', needsKey: false },
 ];
 
 const MODELS_PATH_HINT: Record<ProviderKind, string> = {
   openai: '/models',
   'openai-compatible': '/models',
+  'azure-openai': '/models',
   anthropic: '/v1/models',
   google: '/models',
   openrouter: '/models',
@@ -182,12 +184,13 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
         return next;
       }
       // Auto-fill the V1 base URL + models path when the user switches kind
-      // on a fresh (unsaved) form so they never submit a blank endpoint.
+      // on a fresh (unsaved) form so Ollama/Anthropic get their proper paths.
       if (!f.id && (!f.base_url.trim() || KINDS.some((k) => k.baseHint === f.base_url))) {
         const hint = KINDS.find((k) => k.id === kind)?.baseHint ?? '';
         if (hint) next.base_url = hint;
       }
-      if (!f.id && (!f.models_path.trim())) {
+      const knownPaths = Object.values(MODELS_PATH_HINT);
+      if (!f.id && (!f.models_path.trim() || knownPaths.includes(f.models_path))) {
         next.models_path = MODELS_PATH_HINT[kind] ?? '/models';
       }
       return next;
@@ -268,6 +271,8 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
       setEditingSavedId(p.id);
       setForm(formFromSaved(p));
     } else {
+      // Clear stale editingSavedId so clicking "Add Provider" never overwrites the previously edited provider.
+      setEditingSavedId(null);
       setSelected(ADD_NEW_VALUE);
       setForm({ ...EMPTY_FORM });
     }

@@ -61,13 +61,33 @@ export function GitPanel({
   const [pushBranch, setPushBranch] = useState('');
   const [outgoing, setOutgoing] = useState<GitCommit[]>([]);
   const [pushDiffSummary, setPushDiffSummary] = useState('');
+  const [stashes, setStashes] = useState<string[]>([]);
+  const [pullOut, setPullOut] = useState('');
+
+  useEffect(() => {
+    setPushBranch('');
+    setSelFile(null);
+    setDiff('');
+    setPullOut('');
+    setPushOpen(false);
+  }, [projectRoot]);
+
+  useEffect(() => {
+    if (!pushOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !pushBusy) setPushOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pushOpen, pushBusy]);
 
   const refresh = useCallback(async () => {
     try {
-      const [st, br, rm] = await Promise.all([
+      const [st, br, rm, sl] = await Promise.all([
         invoke<GitFileStatus[]>('git_status', { project_root: projectRoot }),
         invoke<GitBranch[]>('git_branch', { project_root: projectRoot }).catch(() => [] as GitBranch[]),
         invoke<GitRemote[]>('git_remote', { project_root: projectRoot }).catch(() => [] as GitRemote[]),
+        invoke<string[]>('git_stash_list', { project_root: projectRoot }).catch(() => [] as string[]),
       ]);
       // A fresh repo has no commits, so git_log legitimately fails — keep the
       // status and branch view instead of failing the whole refresh.
@@ -81,6 +101,7 @@ export function GitPanel({
       setLog(lg);
       setBranches(br);
       setRemotes(rm);
+      setStashes(sl ?? []);
       const cur = br.find((b) => b.current);
       if (cur) setPushBranch((prev) => prev || cur.name);
     } catch (err) {
@@ -95,6 +116,15 @@ export function GitPanel({
   const stagePath = async (path: string | null) => {
     try {
       await invoke('git_stage', { project_root: projectRoot, path });
+      void refresh();
+    } catch (err) {
+      onToast(errMsg(err));
+    }
+  };
+
+  const unstagePath = async (path: string | null) => {
+    try {
+      await invoke('git_unstage', { project_root: projectRoot, path });
       void refresh();
     } catch (err) {
       onToast(errMsg(err));
@@ -147,6 +177,19 @@ export function GitPanel({
     }
   };
 
+  const doStashPop = async (stashRef?: string) => {
+    try {
+      const out = await invoke<string>('git_stash_pop', {
+        project_root: projectRoot,
+        stash_ref: stashRef ?? null,
+      });
+      onToast(out || 'Stash popped');
+      void refresh();
+    } catch (err) {
+      onToast(errMsg(err));
+    }
+  };
+
   const doPull = async () => {
     try {
       const out = await invoke<string>('git_pull', {
@@ -161,8 +204,6 @@ export function GitPanel({
       onToast(errMsg(err));
     }
   };
-
-  const [pullOut, setPullOut] = useState('');
 
   // Pre-push modal: gather remote, branch, recent commits, changed files,
   // and a diff summary before anything is pushed.
@@ -232,6 +273,18 @@ export function GitPanel({
     }
   };
 
+  const createBranch = async () => {
+    const name = window.prompt('New branch name:');
+    if (!name || !name.trim()) return;
+    try {
+      await invoke('git_branch_create', { project_root: projectRoot, name: name.trim() });
+      onToast(`Created and checked out ${name.trim()}`);
+      void refresh();
+    } catch (err) {
+      onToast(errMsg(err));
+    }
+  };
+
   const mergeBranch = async () => {
     const name = window.prompt('Merge branch into current:');
     if (!name || !name.trim()) return;
@@ -267,6 +320,9 @@ export function GitPanel({
               {b.current ? '● ' : ''}{b.name}
             </button>
           ))}
+          <button className="gf-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void createBranch()} title="Create and switch to a new branch">
+            + Branch
+          </button>
           <button className="gf-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void mergeBranch()} title="Merge a branch into current">
             Merge…
           </button>
@@ -284,31 +340,58 @@ export function GitPanel({
             >
               Stage all
             </button>
-          </div>
-        )}
-        {status.map((f) => (
-          <div
-            key={f.path}
-            className={`gf-git-status-row${selFile === f.path ? ' selected' : ''}`}
-            onClick={() => void loadDiff(f.path, false)}
-          >
-            <span className="gf-git-xy">{`${f.staged}${f.worktree}`}</span>
-            <span className="gf-grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.path}</span>
-            {f.worktree !== ' ' && (
+            {status.some((f) => f.staged !== ' ' && f.staged !== '?') && (
               <button
                 className="gf-btn"
-                style={{ padding: '0 6px', fontSize: 11 }}
-                title="Stage this change"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void stagePath(f.path);
-                }}
+                style={{ padding: '2px 8px', fontSize: 11 }}
+                onClick={() => void unstagePath(null)}
+                title="Unstage all staged changes"
               >
-                Stage
+                Unstage all
               </button>
             )}
           </div>
-        ))}
+        )}
+        {status.map((f) => {
+          const isStaged = f.staged !== ' ' && f.staged !== '?';
+          const stagedOnly = isStaged && f.worktree === ' ';
+          return (
+            <div
+              key={f.path}
+              className={`gf-git-status-row${selFile === f.path ? ' selected' : ''}`}
+              onClick={() => void loadDiff(f.path, stagedOnly)}
+            >
+              <span className="gf-git-xy">{`${f.staged}${f.worktree}`}</span>
+              <span className="gf-grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.path}</span>
+              {isStaged && (
+                <button
+                  className="gf-btn"
+                  style={{ padding: '0 6px', fontSize: 11 }}
+                  title="Unstage this change"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void unstagePath(f.path);
+                  }}
+                >
+                  Unstage
+                </button>
+              )}
+              {f.worktree !== ' ' && (
+                <button
+                  className="gf-btn"
+                  style={{ padding: '0 6px', fontSize: 11 }}
+                  title="Stage this change"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void stagePath(f.path);
+                  }}
+                >
+                  Stage
+                </button>
+              )}
+            </div>
+          );
+        })}
         {status.length === 0 && (
           <p className="gf-muted" style={{ padding: '0 10px', fontSize: 12 }}>Working tree clean.</p>
         )}
@@ -350,6 +433,11 @@ export function GitPanel({
             <button className="gf-btn" onClick={() => void doStash()}>
               Stash
             </button>
+            {stashes.length > 0 && (
+              <button className="gf-btn" onClick={() => void doStashPop()} title={stashes[0]}>
+                Pop stash ({stashes.length})
+              </button>
+            )}
             <button className="gf-btn" onClick={() => void doPull()}>
               Pull
             </button>

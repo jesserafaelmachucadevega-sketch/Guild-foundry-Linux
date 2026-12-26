@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { copyToClipboard } from '../lib/api';
 import { stripMachineSyntax } from '../lib/sanitize';
 import type { Artifact, ChatMessage } from '../lib/types';
@@ -21,12 +21,29 @@ interface Props {
 
 const EMOJI_REACTIONS = ['😊','😂','❓','❗','🤯','😛'];
 
-function renderText(content: string): React.ReactNode {
+function renderText(content: string, onCopyCode: (code: string) => void): React.ReactNode {
   const parts = content.split(/(```[\s\S]*?```)/g);
   return parts.map((part, i) => {
     if (part.startsWith('```')) {
-      const code = part.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '');
-      return <pre key={i}>{code}</pre>;
+      const firstNl = part.indexOf('\n');
+      const lang = firstNl > 3 ? part.slice(3, firstNl).trim() : '';
+      const code = (firstNl > 0 ? part.slice(firstNl + 1) : part.slice(3)).replace(/```$/, '');
+      return (
+        <div key={i} className="gf-code-block" style={{ position: 'relative', margin: '6px 0' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, opacity: 0.75, padding: '2px 8px', borderBottom: '1px solid var(--gf-border)' }}>
+            <span>{lang || 'code'}</span>
+            <button
+              className="gf-icon-btn"
+              style={{ fontSize: 11, padding: '1px 6px' }}
+              onClick={() => onCopyCode(code)}
+              title="Copy code block"
+            >
+              Copy
+            </button>
+          </div>
+          <pre style={{ margin: 0 }}>{code}</pre>
+        </div>
+      );
     }
     return <span key={i}>{part}</span>;
   });
@@ -34,7 +51,26 @@ function renderText(content: string): React.ReactNode {
 
 export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReaction, reactions, onArtifactSubmit, statusSlot, assistantVariant }: Props): React.ReactElement {
   const [showEmojis, setShowEmojis] = useState(false);
+  const emojiRef = useRef<HTMLSpanElement>(null);
   const isUser = message.role === 'user';
+
+  useEffect(() => {
+    if (!showEmojis) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowEmojis(false);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (emojiRef.current && !emojiRef.current.contains(e.target as Node)) {
+        setShowEmojis(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onClick);
+    };
+  }, [showEmojis]);
 
   const copy = async (): Promise<void> => {
     try {
@@ -43,6 +79,12 @@ export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReactio
     } catch (e) {
       onToast(`Copy failed — ${e instanceof Error ? e.message : String(e)}`);
     }
+  };
+
+  const copyCode = (code: string): void => {
+    void copyToClipboard(code)
+      .then(() => onToast('Code copied'))
+      .catch((e) => onToast(`Copy failed — ${e instanceof Error ? e.message : String(e)}`));
   };
 
   const branch = (): void => {
@@ -63,6 +105,8 @@ export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReactio
   const roleClass = isUser
     ? 'gf-bubble-user'
     : `gf-bubble-assistant gf-bubble-assistant--${assistantVariant ?? 'cloud'}`;
+  // Never strip user messages; only sanitize assistant replies from leaked machine tags.
+  const displayContent = isUser ? message.content : stripMachineSyntax(message.content);
   return (
     <div className={`gf-bubble ${roleClass}`}>
       <div className="gf-bubble-header">
@@ -72,13 +116,33 @@ export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReactio
         {msgReactions && Object.keys(msgReactions).length > 0 && (
           <span className="gf-reaction-summary">
             {Object.entries(msgReactions)
+              .filter(([, count]) => count > 0)
               .map(([emoji, count]) => `${emoji} ${count}`)
               .join(' ')}
           </span>
         )}
       </div>
       <div className="gf-bubble-body">
-        {renderText(stripMachineSyntax(message.content))}
+        {!isUser && message.reasoning && message.reasoning.trim().length > 0 && (
+          <details
+            className="gf-reasoning"
+            style={{
+              marginBottom: 8,
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'rgba(0,0,0,0.12)',
+              fontSize: 12,
+            }}
+          >
+            <summary style={{ cursor: 'pointer', fontWeight: 600, opacity: 0.85 }}>
+              Thinking process ({message.reasoning.trim().length} chars)
+            </summary>
+            <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, opacity: 0.85, maxHeight: 220, overflowY: 'auto' }}>
+              {message.reasoning}
+            </div>
+          </details>
+        )}
+        {renderText(displayContent, copyCode)}
         {(message.artifacts ?? []).map((a: Artifact, i: number) => (
           <ArtifactRenderer
             key={i}
@@ -89,23 +153,27 @@ export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReactio
       </div>
       <div className="gf-bubble-actions-row">
         {statusSlot}
-        <span className="gf-bubble-actions">
+        <span className="gf-bubble-actions" ref={emojiRef}>
           {onReply && (
             <button className="gf-icon-btn gf-reply" onClick={reply} title="Reply">
               ↩
             </button>
           )}
-          <button className="gf-icon-btn gf-emoji-btn" onClick={() => setShowEmojis((s) => !s)} title="React">
-            😊
-          </button>
-          {showEmojis && (
-            <div className="gf-emoji-picker">
-              {EMOJI_REACTIONS.map((e) => (
-                <button key={e} className="gf-emoji-option" onClick={() => react(e)}>
-                  {e}
-                </button>
-              ))}
-            </div>
+          {onEmojiReaction && (
+            <>
+              <button className="gf-icon-btn gf-emoji-btn" onClick={() => setShowEmojis((s) => !s)} title="React">
+                😊
+              </button>
+              {showEmojis && (
+                <div className="gf-emoji-picker">
+                  {EMOJI_REACTIONS.map((e) => (
+                    <button key={e} className="gf-emoji-option" onClick={() => react(e)}>
+                      {e}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
           {onBranch && message.role !== 'user' && (
             <button className="gf-icon-btn" onClick={branch} title="Fork thread from here">

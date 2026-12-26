@@ -126,7 +126,28 @@ fn db_conn() -> Result<rusqlite::Connection, String> {
     let path = DB_PATH
         .get()
         .ok_or_else(|| "build engine not initialized (init_build_engine)".to_string())?;
-    rusqlite::Connection::open(path).map_err(|e| format!("db open failed: {e}"))
+    let conn = rusqlite::Connection::open(path).map_err(|e| format!("db open failed: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(conn)
+}
+
+/// Snapshot of tracked build workers for the Diagnostics dashboard.
+pub(crate) fn active_workers_summary() -> Vec<serde_json::Value> {
+    let Ok(guard) = registry().lock() else {
+        return Vec::new();
+    };
+    guard
+        .values()
+        .map(|s| {
+            serde_json::json!({
+                "build_id": s.build_id,
+                "target": s.target,
+                "phase": s.phase.as_str(),
+                "attempts": s.attempts,
+                "root": s.root.to_string_lossy(),
+            })
+        })
+        .collect()
 }
 
 fn now_rfc3339() -> String {
@@ -780,10 +801,17 @@ async fn build_loop(app: tauri::AppHandle, build_id: String) {
         }
 
         if ok {
-            // FULL VALIDATION: run the whole detected test suite.
+            // FULL VALIDATION: run the whole detected test suite on the blocking pool.
             stage(&build_id, &app, "FULL VALIDATION");
             let _ = with_state(&build_id, |s| s.phase = BuildPhase::Validating);
-            match run_tests_impl(&root) {
+            let root_for_tests = root.clone();
+            let test_res = tauri::async_runtime::spawn_blocking(move || {
+                run_tests_impl(&root_for_tests)
+            })
+            .await
+            .map_err(|e| format!("test runner join error: {e}"))
+            .and_then(|r| r);
+            match test_res {
                 Ok(summary) => {
                     for sl in summary.lines() {
                         say(&build_id, &app, sl, "stdout");
@@ -924,8 +952,17 @@ async fn build_loop(app: tauri::AppHandle, build_id: String) {
 }
 
 fn summary_contains_failure(summary: &str) -> bool {
-    let lower = summary.to_lowercase();
-    lower.contains("fail") && !lower.contains("0 fail")
+    static NONZERO_FAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let nonzero = NONZERO_FAIL_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^\d])([1-9]\d*)\s+failed\b|\btest result:\s*FAILED\b|\bFAIL\s+\S+|\bexit[=:\s]+[1-9]\d*").expect("valid regex")
+    });
+    if nonzero.is_match(summary) {
+        return true;
+    }
+    summary.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        l.starts_with("fail:") || l.starts_with("failed:") || l.contains("status: fail")
+    })
 }
 
 /// Failure report artifact + halted state (master spec section 31).

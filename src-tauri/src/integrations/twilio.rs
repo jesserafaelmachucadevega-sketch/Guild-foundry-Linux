@@ -269,15 +269,18 @@ pub fn call_status(app: &tauri::AppHandle, call_sid: Option<&str>) -> Result<Val
     }
 }
 
-/// Connections "Test" button — verifies Twilio credentials.
+/// Connections "Test" button — verifies Twilio credentials (async off UI thread).
 #[tauri::command]
-pub fn twilio_test_connection(app: tauri::AppHandle) -> Result<AccountTest, String> {
+pub async fn twilio_test_connection(app: tauri::AppHandle) -> Result<AccountTest, String> {
     let started = Instant::now();
-    let result = (|| -> Result<String, String> {
+    let result: Result<String, String> = async {
         let (sid, from) = load_config(&app)?;
+        if !sid.starts_with("AC") || !sid.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("Invalid Twilio Account SID (expected AC followed by alphanumeric characters)".to_string());
+        }
         let token = load_token()?;
         let url = format!("https://api.twilio.com/2010-04-01/Accounts/{}.json", sid);
-        let (code, text) = tauri::async_runtime::block_on(get_json(&sid, &token, &url))?;
+        let (code, text) = get_json(&sid, &token, &url).await?;
         if code != 200 {
             return Err(twilio_error(code, &text));
         }
@@ -287,7 +290,8 @@ pub fn twilio_test_connection(app: tauri::AppHandle) -> Result<AccountTest, Stri
             .and_then(|n| n.as_str())
             .unwrap_or("account");
         Ok(format!("Twilio account '{}' verified (sending from {})", name, from))
-    })();
+    }
+    .await;
     Ok(match result {
         Ok(detail) => AccountTest {
             ok: true,
@@ -302,6 +306,35 @@ pub fn twilio_test_connection(app: tauri::AppHandle) -> Result<AccountTest, Stri
             latency_ms: started.elapsed().as_millis() as u64,
         },
     })
+}
+
+/// Hang up / cancel an active Twilio call (counterpart to `call_start`).
+pub fn call_hangup(app: &tauri::AppHandle, call_sid: &str) -> Result<Value, String> {
+    let call_sid = call_sid.trim();
+    if !call_sid.starts_with("CA") || !call_sid.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("invalid Twilio Call SID (expected CA...)".to_string());
+    }
+    let (sid, _) = load_config(app)?;
+    let token = load_token()?;
+    let url = format!(
+        "https://api.twilio.com/2010-04-01/Accounts/{}/Calls/{}.json",
+        sid, call_sid
+    );
+    let (code, text) = tauri::async_runtime::block_on(post_form(
+        &sid,
+        &token,
+        &url,
+        &[("Status", "completed")],
+    ))?;
+    if code == 200 {
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(json!({
+            "sid": call_sid,
+            "status": v.get("status").and_then(|s| s.as_str()).unwrap_or("completed"),
+        }))
+    } else {
+        Err(twilio_error(code, &text))
+    }
 }
 
 // ---------------------------------------------------------------------------

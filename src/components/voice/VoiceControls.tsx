@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { getSpeechEnabled, setSpeechEnabled, startMicRecording, stopSpeech } from './speech';
+import { getSpeechEnabled, onSpeechToggle, setSpeechEnabled, startMicRecording, stopSpeech } from './speech';
 
 interface Props {
   /** Transcript lands here — the parent puts it in its input or sends it. */
@@ -10,13 +10,14 @@ interface Props {
 
 /**
  * Mic button (record → transcribe → text) + speech mute/unmute toggle.
- * When speech is unmuted, the parent should speak new agent messages
- * immediately (see speakText).
+ * Speech mute stays enabled even while an agent/debate is active so the user
+ * can always silence playback immediately.
  */
 export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
   const [speechOn, setSpeechOn] = useState(false);
   const [recording, setRecording] = useState(false);
   const [working, setWorking] = useState(false);
+  const startingRef = useRef(false);
   const recRef = useRef<{ stop: () => Promise<string>; cancel: () => void } | null>(null);
 
   useEffect(() => {
@@ -24,8 +25,12 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
     void getSpeechEnabled().then((on) => {
       if (!cancelled) setSpeechOn(on);
     });
+    const off = onSpeechToggle((on) => {
+      if (!cancelled) setSpeechOn(on);
+    });
     return () => {
       cancelled = true;
+      off();
       stopSpeech();
       const rec = recRef.current;
       recRef.current = null;
@@ -41,8 +46,8 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
   };
 
   const toggleMic = async () => {
+    if (startingRef.current) return;
     if (recording) {
-      // Stop and transcribe.
       const rec = recRef.current;
       if (!rec) {
         setRecording(false);
@@ -62,6 +67,7 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       }
       return;
     }
+    startingRef.current = true;
     try {
       recRef.current = await startMicRecording();
       setRecording(true);
@@ -69,6 +75,8 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       recRef.current = null;
       setRecording(false);
       onToast('Microphone unavailable — check browser permission');
+    } finally {
+      startingRef.current = false;
     }
   };
 
@@ -77,7 +85,7 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       <button
         className={`gf-icon-btn${recording ? ' gf-rec' : ''}`}
         onClick={() => void toggleMic()}
-        disabled={disabled || working}
+        disabled={(!recording && disabled) || working}
         title={recording ? 'Stop and transcribe' : 'Dictate'}
       >
         {working ? '…' : recording ? 'Stop' : 'Mic'}
@@ -85,7 +93,6 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       <button
         className="gf-icon-btn"
         onClick={() => void toggleSpeech()}
-        disabled={disabled}
         title={speechOn ? 'Mute speech' : 'Unmute speech'}
       >
         {speechOn ? 'Sound on' : 'Muted'}

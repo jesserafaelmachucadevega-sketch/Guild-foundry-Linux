@@ -26,6 +26,7 @@ function TreeNode({
   projectRoot,
   depth,
   selected,
+  refreshKey,
   onSelect,
   onRefresh,
   onToast,
@@ -34,6 +35,7 @@ function TreeNode({
   projectRoot: string;
   depth: number;
   selected: string | null;
+  refreshKey: number;
   onSelect: (rel: string, isDir: boolean) => void;
   onRefresh: () => void;
   onToast: (t: string) => void;
@@ -54,11 +56,16 @@ function TreeNode({
   }, [entry.rel, projectRoot, onToast]);
 
   useEffect(() => {
+    if (entry.is_dir) setChildren(null);
+  }, [refreshKey, entry.is_dir]);
+
+  useEffect(() => {
     if (expanded && entry.is_dir && children === null) void load();
   }, [expanded, entry.is_dir, children, load]);
 
   const toggle = () => {
     if (entry.is_dir) {
+      onSelect(entry.rel, true);
       if (!expanded && children === null) void load();
       setExpanded(!expanded);
     } else {
@@ -97,7 +104,7 @@ function TreeNode({
         onClick={toggle}
         onContextMenu={(e) => {
           e.preventDefault();
-          onSelect(entry.rel, false);
+          onSelect(entry.rel, entry.is_dir);
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
@@ -142,6 +149,7 @@ function TreeNode({
               projectRoot={projectRoot}
               depth={depth + 1}
               selected={selected}
+              refreshKey={refreshKey}
               onSelect={onSelect}
               onRefresh={() => {
                 setChildren(null);
@@ -169,6 +177,13 @@ export function ProjectExplorer({
 }): React.ReactElement {
   const [root, setRoot] = useState<FsEntry[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [selectedDir, setSelectedDir] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedDir(null);
+  }, [projectRoot, selected]);
+
+  const activeSelected = selectedDir ?? selected;
 
   const loadRoot = useCallback(async () => {
     try {
@@ -193,30 +208,23 @@ export function ProjectExplorer({
       onToast('Name may not contain ".."');
       return;
     }
-    // Top-level list only knows top-level dirs; for nested selections fall
-    // back to treating the selection as a directory when its last segment
-    // has no file extension, otherwise use its parent directory.
     let base = '';
-    if (selected) {
+    if (selectedDir) {
+      base = selectedDir;
+    } else if (selected) {
       const top = root.find((e) => e.rel === selected);
       if (top?.is_dir) base = selected;
-      else if (root.some((e) => selected === e.rel || selected.startsWith(`${e.rel}/`))) base = selected.split('/').slice(0, -1).join('/');
-      else {
-        const last = selected.split('/').pop() ?? '';
-        base = last.includes('.') ? selected.split('/').slice(0, -1).join('/') : selected;
-      }
-      // If the selection itself looks like a file, create beside it.
-      if (!top && base === selected) {
-        const last = selected.split('/').pop() ?? '';
-        if (last.includes('.')) base = selected.split('/').slice(0, -1).join('/');
-      }
+      else base = selected.split('/').slice(0, -1).join('/');
     }
     const rel = base ? `${base}/${name}` : name;
     try {
       await invoke('ws_create', { project_root: projectRoot, rel, is_dir: isDir });
       onToast(isDir ? 'Folder created' : 'File created');
       setRefreshKey((k) => k + 1);
-      if (!isDir) onOpenFile(rel);
+      if (!isDir) {
+        setSelectedDir(null);
+        onOpenFile(rel);
+      }
     } catch (err) {
       onToast(desktopError(err));
     }
@@ -239,8 +247,16 @@ export function ProjectExplorer({
             entry={e}
             projectRoot={projectRoot}
             depth={0}
-            selected={selected}
-            onSelect={(rel) => onOpenFile(rel)}
+            selected={activeSelected}
+            refreshKey={refreshKey}
+            onSelect={(rel, isDir) => {
+              if (isDir) {
+                setSelectedDir(rel);
+              } else {
+                setSelectedDir(null);
+                onOpenFile(rel);
+              }
+            }}
             onRefresh={() => setRefreshKey((k) => k + 1)}
             onToast={onToast}
           />
@@ -271,7 +287,7 @@ export function ProjectExplorer({
           }}
         />
       </div>
-      <FileOpsPanel projectRoot={projectRoot} selected={selected} onToast={onToast} onRefresh={() => setRefreshKey((k) => k + 1)} />
+      <FileOpsPanel projectRoot={projectRoot} selected={activeSelected} onToast={onToast} onRefresh={() => setRefreshKey((k) => k + 1)} />
       <IndexPanel projectRoot={projectRoot} onToast={onToast} />
     </div>
   );

@@ -77,13 +77,9 @@ fn gpu_summary() -> Option<String> {
         let device = std::fs::read_to_string(device_dir.join("device"))
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
-        let driver = std::fs::read_to_string(device_dir.join("driver"))
+        let driver = std::fs::read_link(device_dir.join("driver"))
             .ok()
-            .and_then(|p| {
-                std::path::Path::new(p.trim())
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-            })
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
             .unwrap_or_else(|| "unknown".to_string());
         cards.push(format!(
             "{}: PCI vendor={} device={} driver={}",
@@ -101,9 +97,13 @@ fn gpu_summary() -> Option<String> {
 /// a 3s timeout. Resolves DNS too, so a DNS failure also reads as offline.
 /// Never hangs the UI.
 async fn network_reachable() -> bool {
+    // Check HTTPS port 443 (port 80 is often blocked on corporate/strict networks).
     matches!(
-        tokio::time::timeout(NETWORK_CHECK_TIMEOUT, tokio::net::TcpStream::connect("example.com:80"))
-            .await,
+        tokio::time::timeout(
+            NETWORK_CHECK_TIMEOUT,
+            tokio::net::TcpStream::connect("example.com:443")
+        )
+        .await,
         Ok(Ok(_))
     )
 }
@@ -140,10 +140,10 @@ pub async fn diag_snapshot(app: tauri::AppHandle) -> Result<DiagSnapshot, String
     let mut best: Option<(&sysinfo::Disk, usize)> = None;
     for disk in disks.list() {
         if let Some(dir) = data_dir.as_ref() {
-            let mp = disk.mount_point().to_string_lossy();
-            let ds = dir.to_string_lossy();
-            if ds.starts_with(mp.as_ref()) && mp.len() > best.map(|(_, len)| len).unwrap_or(0) {
-                best = Some((disk, mp.len()));
+            let mp = disk.mount_point();
+            let mp_len = mp.as_os_str().len();
+            if dir.starts_with(mp) && mp_len > best.map(|(_, len)| len).unwrap_or(0) {
+                best = Some((disk, mp_len));
             }
         }
     }
@@ -194,15 +194,16 @@ pub fn diag_token_stats() -> Result<TokenStats, String> {
     })
 }
 
-/// Build worker state belongs to Phase 8 (build/test/fix engine). The module
-/// does not exist yet, so this reports that honestly instead of inventing
-/// workers.
+/// Live build worker state from the Phase 8 build/test/fix engine.
 #[tauri::command]
 pub fn diag_build_workers() -> Result<BuildWorkerState, String> {
-    Ok(BuildWorkerState {
-        workers: Vec::new(),
-        note: "build worker state lands with Phase 8".to_string(),
-    })
+    let workers = crate::build::active_workers_summary();
+    let note = if workers.is_empty() {
+        "No builds tracked in this session.".to_string()
+    } else {
+        format!("{} build worker(s) tracked.", workers.len())
+    };
+    Ok(BuildWorkerState { workers, note })
 }
 
 fn crash_state_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -222,7 +223,9 @@ pub fn crash_state_save(app: tauri::AppHandle, state_json: String) -> Result<(),
     serde_json::from_str::<serde_json::Value>(&state_json)
         .map_err(|e| format!("refusing to save invalid crash-state JSON: {}", e))?;
     let path = crash_state_path(&app)?;
-    std::fs::write(&path, state_json).map_err(|e| format!("cannot write crash state: {}", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &state_json).map_err(|e| format!("cannot write crash state: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot finalize crash state: {}", e))?;
     Ok(())
 }
 

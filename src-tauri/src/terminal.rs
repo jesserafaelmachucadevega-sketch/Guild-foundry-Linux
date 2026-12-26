@@ -53,6 +53,9 @@ pub struct ExecOut {
 fn apply_resource_limits(cmd: &mut Command, cpu_secs: Option<u64>) {
     unsafe {
         cmd.pre_exec(move || {
+            // Put the child in its own process group/session so killing -pid
+            // terminates grandchildren (e.g. vite under npm run dev) cleanly.
+            libc::setsid();
             // No core dumps.
             let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             libc::setrlimit(libc::RLIMIT_CORE, &core);
@@ -73,8 +76,38 @@ fn apply_resource_limits(cmd: &mut Command, cpu_secs: Option<u64>) {
     }
 }
 
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+const MAX_DRAIN_BYTES: usize = 512 * 1024;
+
+fn drain_bounded<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < MAX_DRAIN_BYTES {
+                    let keep = (MAX_DRAIN_BYTES - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..keep]);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Execute `cmd` with `args` inside `root`, synchronously, with a hard
-/// timeout. The child is killed on timeout; `timed_out` reports it.
+/// timeout. The child process group is killed on timeout; `timed_out` reports it.
 pub(crate) fn exec_command(
     root: &Path,
     cmd: &str,
@@ -90,6 +123,7 @@ pub(crate) fn exec_command(
     command
         .args(args)
         .current_dir(&root)
+        .env_clear()
         .envs(sanitized_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -99,68 +133,46 @@ pub(crate) fn exec_command(
         .spawn()
         .map_err(|e| format!("cannot start '{}': {}", cmd, e))?;
 
-    // Drain stdout/stderr on background threads so a chatty child can never
-    // deadlock on a full pipe while we poll for the timeout.
-    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    if let Some(out) = child.stdout.take() {
-        let buf = Arc::clone(&stdout_buf);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(out);
-            let mut tmp = Vec::new();
-            let _ = reader.read_to_end(&mut tmp);
-            if let Ok(mut b) = buf.lock() {
-                b.extend_from_slice(&tmp);
-            }
-        });
-    }
-    if let Some(err) = child.stderr.take() {
-        let buf = Arc::clone(&stderr_buf);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(err);
-            let mut tmp = Vec::new();
-            let _ = reader.read_to_end(&mut tmp);
-            if let Ok(mut b) = buf.lock() {
-                b.extend_from_slice(&tmp);
-            }
-        });
-    }
+    // Drain stdout/stderr on background threads (bounded to 512 KiB each) so a
+    // chatty child can neither deadlock pipes nor OOM the host.
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|out| thread::spawn(move || drain_bounded(out)));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|err| thread::spawn(move || drain_bounded(err)));
 
     let start = Instant::now();
     let mut timed_out = false;
-    let status = loop {
+    let exit_code = loop {
         match child.try_wait().map_err(|e| format!("wait failed: {}", e))? {
-            Some(status) => break status,
+            Some(status) => break status.code().unwrap_or(-1),
             None => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     timed_out = true;
-                    break child
-                        .try_wait()
-                        .map_err(|e| format!("wait after kill failed: {}", e))?
-                        .ok_or_else(|| "process vanished after kill".to_string())?;
+                    break -1;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
         }
     };
 
-    // Give the drain threads a moment to flush the pipes.
-    thread::sleep(Duration::from_millis(50));
-    let stdout = stdout_buf
-        .lock()
-        .map(|b| String::from_utf8_lossy(&b).to_string())
+    let stdout_bytes = out_handle
+        .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    let stderr = stderr_buf
-        .lock()
-        .map(|b| String::from_utf8_lossy(&b).to_string())
+    let stderr_bytes = err_handle
+        .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
 
     Ok(ExecOut {
         stdout: truncate_output(&stdout),
         stderr: truncate_output(&stderr),
-        exit_code: status.code().unwrap_or(-1),
+        exit_code,
         timed_out,
     })
 }
@@ -425,6 +437,7 @@ pub fn term_start(
     command
         .args(&args)
         .current_dir(&root)
+        .env_clear()
         .envs(sanitized_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -549,9 +562,8 @@ pub fn term_list() -> Result<Vec<ProcInfo>, String> {
     Ok(out)
 }
 
-/// Kill a tracked process via its OS child handle, then drop it from the
-/// registry. Note: `Child::kill` signals the direct child only; orphaned
-/// grandchildren are not reaped (documented limitation, needs process groups).
+/// Kill a tracked process and its entire process group, then drop it from the
+/// registry.
 #[tauri::command]
 pub fn term_kill(id: String) -> Result<(), String> {
     let mut reg = registry()
@@ -561,8 +573,7 @@ pub fn term_kill(id: String) -> Result<(), String> {
     drop(reg);
     let child = proc.child.lock().ok().and_then(|mut g| g.take());
     if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_process_group(&mut child);
     }
     if let Ok(mut r) = proc.running.lock() {
         *r = false;
@@ -570,19 +581,48 @@ pub fn term_kill(id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Drop exited processes from the registry so old scrollback buffers don't leak.
+#[tauri::command]
+pub fn term_clear_exited() -> Result<usize, String> {
+    let mut reg = registry()
+        .lock()
+        .map_err(|_| "process registry poisoned".to_string())?;
+    let before = reg.len();
+    reg.retain(|_, p| p.running.lock().map(|r| *r).unwrap_or(false));
+    Ok(before - reg.len())
+}
+
+/// Kill every tracked background process on app exit so dev servers don't orphan.
+pub fn shutdown_all() {
+    let procs: Vec<LiveProcess> = match registry().lock() {
+        Ok(mut reg) => reg.drain().map(|(_, v)| v).collect(),
+        Err(_) => return,
+    };
+    for proc in procs {
+        let child = proc.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child {
+            kill_process_group(&mut child);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // One-shot execute + classification commands
 // ---------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn term_exec(
+pub async fn term_exec(
     project_root: String,
     cmd: String,
     args: Vec<String>,
     timeout_secs: Option<u64>,
 ) -> Result<ExecOut, String> {
-    let root = canonical_root_checked(Path::new(&project_root))?;
-    exec_command(&root, &cmd, &args, timeout_secs.unwrap_or(60))
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = canonical_root_checked(Path::new(&project_root))?;
+        exec_command(&root, &cmd, &args, timeout_secs.unwrap_or(60))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Classify a command for progressive confirmation. Returns one of

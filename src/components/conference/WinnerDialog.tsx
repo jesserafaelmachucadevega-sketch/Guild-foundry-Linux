@@ -16,11 +16,15 @@ export function WinnerDialog({ open, count, onSubmit, onCancel }: WinnerDialogPr
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (open) {
-      setValue('');
-      setError('');
-    }
-  }, [open ]);
+    if (!open) return;
+    setValue('');
+    setError('');
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onCancel]);
 
   if (!open) return null;
 
@@ -35,8 +39,8 @@ export function WinnerDialog({ open, count, onSubmit, onCancel }: WinnerDialogPr
   };
 
   return (
-    <div className="gf-modal-backdrop">
-      <div className="gf-modal" role="dialog" aria-label="Declare debate winner">
+    <div className="gf-modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
+      <div className="gf-modal" role="dialog" aria-modal="true" aria-label="Declare debate winner">
         <div className="gf-pane-header" style={{ marginBottom: 12 }}>
           <span>Declare a winner</span>
         </div>

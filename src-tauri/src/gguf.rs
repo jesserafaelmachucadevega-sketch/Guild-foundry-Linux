@@ -119,15 +119,26 @@ pub fn scan_files(app: &tauri::AppHandle) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// Refresh the `models` table rows for the local-gguf provider.
+/// Refresh the `models` table rows for the local-gguf provider while
+/// preserving existing favorite/hidden flags across rescans.
 pub fn sync_models(app: &tauri::AppHandle) -> Result<usize, String> {
     let files = scan_files(app);
-    let conn = crate::providers::open_db(app)?;
-    conn.execute(
-        "DELETE FROM models WHERE provider_id = ?1",
-        [PROVIDER_ID],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut conn = crate::providers::open_db(app)?;
+    let mut flags: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, favorite, hidden FROM models WHERE provider_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([PROVIDER_ID], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for row in rows.flatten() {
+                flags.insert(row.0, (row.1, row.2));
+            }
+        }
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM models WHERE provider_id = ?1", [PROVIDER_ID])
+        .map_err(|e| e.to_string())?;
     let mut count = 0usize;
     for (path, size) in &files {
         let path_str = path.to_string_lossy().to_string();
@@ -137,22 +148,26 @@ pub fn sync_models(app: &tauri::AppHandle) -> Result<usize, String> {
             .unwrap_or("model");
         let display = format!("{}  ({:.2} GB)", stem, *size as f64 / 1_073_741_824.0);
         let id = format!("{}:{}", PROVIDER_ID, path_str);
-        conn.execute(
+        let (fav, hid) = flags.get(&id).copied().unwrap_or((0, 0));
+        tx.execute(
             "INSERT OR REPLACE INTO models
-             (id, model_id, display_name, provider_id, pricing_class, context_window, capabilities)
-             VALUES (?1, ?2, ?3, ?4, 'free', NULL, ?5)",
+             (id, model_id, display_name, provider_id, pricing_class, context_window, capabilities, favorite, hidden)
+             VALUES (?1, ?2, ?3, ?4, 'free', NULL, ?5, ?6, ?7)",
             rusqlite::params![
                 id,
                 path_str,
                 display,
                 PROVIDER_ID,
                 json!({ "tools": true, "vision": false, "reasoning": false, "structured": false })
-                    .to_string()
+                    .to_string(),
+                fav,
+                hid,
             ],
         )
         .map_err(|e| e.to_string())?;
         count += 1;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(count)
 }
 
@@ -648,13 +663,34 @@ pub fn gguf_set_folders(app: tauri::AppHandle, folders: Vec<String>) -> Result<u
     sync_models(&app)
 }
 
+fn gpu_backend_label() -> &'static str {
+    #[cfg(feature = "cuda")]
+    {
+        return "CUDA GPU";
+    }
+    #[cfg(all(not(feature = "cuda"), feature = "vulkan"))]
+    {
+        return "Vulkan GPU";
+    }
+    #[cfg(all(not(feature = "cuda"), not(feature = "vulkan")))]
+    {
+        "CPU (rebuild with --features vulkan or cuda for GPU offload)"
+    }
+}
+
 #[tauri::command]
 pub fn gguf_status(app: tauri::AppHandle) -> Result<Value, String> {
     let guard = model_slot().lock().map_err(|e| e.to_string())?;
+    let emb = embed_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| m.path.to_string_lossy().to_string()));
     Ok(json!({
         "loaded": guard.as_ref().map(|m| m.path.to_string_lossy().to_string()),
+        "embed_loaded": emb,
         "context": ctx_size(&app),
-        "engine": "llama.cpp (in-process)",
+        "engine": format!("llama.cpp ({})", gpu_backend_label()),
+        "gpu_accelerated": cfg!(any(feature = "vulkan", feature = "cuda")),
     }))
 }
 
@@ -677,9 +713,18 @@ pub async fn gguf_load(app: tauri::AppHandle, path: String) -> Result<Value, Str
 
 #[tauri::command]
 pub fn gguf_unload() -> Result<(), String> {
-    let mut slot = model_slot().lock().map_err(|e| e.to_string())?;
-    *slot = None;
+    if let Ok(mut slot) = model_slot().lock() {
+        *slot = None;
+    }
+    if let Ok(mut emb) = embed_slot().lock() {
+        *emb = None;
+    }
     Ok(())
+}
+
+/// Release resident chat and embedding models on app exit.
+pub fn shutdown() {
+    let _ = gguf_unload();
 }
 
 #[tauri::command]

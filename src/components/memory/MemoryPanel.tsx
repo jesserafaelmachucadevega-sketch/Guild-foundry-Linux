@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useEffect, useState } from 'react';
-import { invoke } from '../../lib/api';
+import { invoke, isDesktop } from '../../lib/api';
 import './memory.css';
 
 // Phase 10 — MemoryPanel: model-isolated memory with composite-key display.
@@ -92,6 +92,7 @@ export function MemoryPanel(): React.ReactElement {
   };
 
   useEffect(() => {
+    if (!isDesktop()) return;
     void refreshSem();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -198,6 +199,7 @@ export function MemoryPanel(): React.ReactElement {
   }
 
   async function consolidate(): Promise<void> {
+    if (!window.confirm('Run memory consolidation now? Duplicate and stale entries will be pruned.')) return;
     setBusy(true);
     setStatus('');
     try {
@@ -209,6 +211,47 @@ export function MemoryPanel(): React.ReactElement {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function removeEntry(entry: MemoryEntry): Promise<void> {
+    if (!window.confirm(`Delete memory entry "${entry.key}"?`)) return;
+    setBusy(true);
+    try {
+      await invoke('memory_delete', {
+        provider_id: entry.providerId,
+        model_name: entry.modelName,
+        version: entry.version,
+        scope: entry.scope,
+        key: entry.key,
+      });
+      setHits((prev) =>
+        prev.filter(
+          (h) =>
+            !(
+              h.entry.scope === entry.scope &&
+              h.entry.providerId === entry.providerId &&
+              h.entry.modelName === entry.modelName &&
+              h.entry.version === entry.version &&
+              h.entry.key === entry.key
+            ),
+        ),
+      );
+      setStatus(`deleted ${entry.key}`);
+    } catch (e) {
+      setStatus(`Delete failed — ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!isDesktop()) {
+    return (
+      <div className="gf-pane mem-panel">
+        <div className="gf-pwa-notice">
+          Memory requires the local SQLite database. <strong>Desktop Capability Required.</strong>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -258,7 +301,15 @@ export function MemoryPanel(): React.ReactElement {
       </div>
 
       <div className="mem-search">
-        <input className="gf-input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="search within this isolation domain…" />
+        <input
+          className="gf-input"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !busy && query.trim().length >= 2) void search();
+          }}
+          placeholder="search within this isolation domain…"
+        />
         <button className="gf-btn" disabled={busy || query.trim().length < 2} onClick={() => void search()}>Search</button>
       </div>
 
@@ -295,6 +346,14 @@ export function MemoryPanel(): React.ReactElement {
               <span className="gf-badge idle">score {(typeof h.score === 'number' ? h.score : 0).toFixed(2)}</span>
               <span className="gf-badge idle">importance {(typeof h.entry.importance === 'number' ? h.entry.importance : 0).toFixed(2)}</span>
               {h.entry.flagged && <span className="gf-badge err">flagged: {h.entry.flagged}</span>}
+              <button
+                className="gf-btn gf-btn-sm"
+                style={{ marginLeft: 'auto' }}
+                disabled={busy}
+                onClick={() => void removeEntry(h.entry)}
+              >
+                Delete
+              </button>
             </div>
           </div>
         ))}

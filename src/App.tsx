@@ -19,15 +19,6 @@ import { invoke, isDesktop, DesktopCapabilityRequired } from './lib/api';
 // Six primary hubs. Former single-purpose views live as interior tabs inside
 // their hub; every section below renders its real implementation.
 
-const SECTION_PHASE: Record<NavSection, number> = {
-  agent: 15,
-  builder: 5,
-  conference: 3,
-  projects: 4,
-  'models-api': 2,
-  'settings-system': 11,
-};
-
 const SECTION_TITLE: Record<NavSection, string> = {
   agent: 'Personal Agent',
   builder: 'App Builder Studio',
@@ -122,6 +113,16 @@ export default function App(): React.ReactElement {
     void loadAppearance().then(applyAppearance);
   }, []);
 
+  // Escape closes the Settings drawer overlay without disturbing the active workspace.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSettingsOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsOpen]);
+
   return (
     <div data-theme={theme} data-bubbles={bubbleStyle} style={{ height: '100%', width: '100%' }}>
     <AppShell
@@ -132,53 +133,67 @@ export default function App(): React.ReactElement {
       toasts={toasts}
       pushToast={pushToast}
       connectionState={connectionState}
-      onOpenSettings={() => setSettingsOpen(true)}
+      onOpenSettings={() => setSettingsOpen((o) => !o)}
     >
       <SchedulerRunner onToast={pushToast} />
       <CrashRecovery onToast={pushToast} onDecide={handleRecovery} />
-      {settingsOpen ? (
-        <div className="gf-workspace">
-          <div style={{ flex: 1 }} />
-          <SettingsDrawer
-            open={settingsOpen}
-            onClose={() => setSettingsOpen(false)}
+      <div style={{ flex: 1, minHeight: 0, display: 'flex', position: 'relative' }}>
+        {section === 'agent' ? (
+          <AgentHarness onToast={pushToast} onNavigate={openSection} />
+        ) : section === 'builder' ? (
+          <BuilderHub onToast={pushToast} />
+        ) : section === 'conference' ? (
+          <ConferenceRoom onToast={pushToast} />
+        ) : section === 'projects' ? (
+          <ProjectsPanel onToast={pushToast} onNavigate={openSection} />
+        ) : section === 'models-api' ? (
+          <ModelsApiHub onToast={pushToast} />
+        ) : section === 'settings-system' ? (
+          <SystemHub
             onToast={pushToast}
-            onNavigate={(s) => {
-              setSettingsOpen(false);
-              openSection(s);
-            }}
+            onNavigate={openSection}
+            theme={theme}
+            onTheme={setTheme}
+            bubbleStyle={bubbleStyle}
+            onBubbleStyle={setBubbleStyle}
+            onEditPrompts={() => setSettingsOpen(true)}
           />
-        </div>
-      ) : section === 'agent' ? (
-        <AgentHarness onToast={pushToast} onNavigate={openSection} />
-      ) : section === 'builder' ? (
-        <BuilderHub onToast={pushToast} />
-      ) : section === 'conference' ? (
-        <ConferenceRoom onToast={pushToast} />
-      ) : section === 'projects' ? (
-        <ProjectsPanel onToast={pushToast} onNavigate={openSection} />
-      ) : section === 'models-api' ? (
-        <ModelsApiHub onToast={pushToast} />
-      ) : section === 'settings-system' ? (
-        <SystemHub
-          onToast={pushToast}
-          onNavigate={openSection}
-          theme={theme}
-          onTheme={setTheme}
-          bubbleStyle={bubbleStyle}
-          onBubbleStyle={setBubbleStyle}
-          onEditPrompts={() => setSettingsOpen(true)}
-        />
-      ) : (
-        <div className="gf-workspace">
-          <div className="gf-pane" style={{ flex: 1, padding: 16 }}>
-            <div className="gf-pane-header">
-              <span>{SECTION_TITLE[section]}</span>
+        ) : (
+          <div className="gf-workspace">
+            <div className="gf-pane" style={{ flex: 1, padding: 16 }}>
+              <div className="gf-pane-header">
+                <span>{SECTION_TITLE[section]}</span>
+              </div>
+              <p className="gf-muted">Unknown section.</p>
             </div>
-            <p className="gf-muted">Unknown section.</p>
           </div>
-        </div>
-      )}
+        )}
+        {settingsOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Settings and system prompts"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 40,
+              display: 'flex',
+              background: 'rgba(0, 0, 0, 0.35)',
+            }}
+          >
+            <div style={{ flex: 1 }} onClick={() => setSettingsOpen(false)} />
+            <SettingsDrawer
+              open={settingsOpen}
+              onClose={() => setSettingsOpen(false)}
+              onToast={pushToast}
+              onNavigate={(s) => {
+                setSettingsOpen(false);
+                openSection(s);
+              }}
+            />
+          </div>
+        )}
+      </div>
     </AppShell>
     </div>
   );

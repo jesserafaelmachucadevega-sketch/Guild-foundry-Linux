@@ -7,9 +7,27 @@
 import { invoke, isDesktop } from './api';
 import { listen } from '@tauri-apps/api/event';
 
+export interface ImageAttachment {
+  mimeType: string;
+  base64: string;
+}
+
 export interface ChatMsg {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  images?: ImageAttachment[];
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface StreamToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
 }
 
 export interface ChatParams {
@@ -25,11 +43,19 @@ export interface ChatParams {
   presencePenalty?: number;
   frequencyPenalty?: number;
   stop?: string[];
+  /** Native function/tool schemas forwarded to providers that support them. */
+  tools?: ToolSpec[];
 }
 
 export interface StreamCallbacks {
   onDelta: (delta: string) => void;
-  onDone: (stats: { latencyMs: number; promptTokens?: number; completionTokens?: number }) => void;
+  onReasoningDelta?: (delta: string) => void;
+  onDone: (stats: {
+    latencyMs: number;
+    promptTokens?: number;
+    completionTokens?: number;
+    toolCalls?: StreamToolCall[];
+  }) => void;
   onError: (err: Error) => void;
   /** Optional explicit cancellation hook. When omitted, cancel reports a
    *  rejected error so promise-based callers never hang forever. */
@@ -51,6 +77,8 @@ function newStreamId(): string {
 interface ChunkPayload {
   stream_id: string;
   delta?: string;
+  reasoning_delta?: string;
+  tool_calls?: StreamToolCall[];
   done?: boolean;
   error?: string;
   latency_ms?: number;
@@ -99,6 +127,7 @@ export async function streamChat(
       void unlisten();
       return;
     }
+    if (p.reasoning_delta && cb.onReasoningDelta) cb.onReasoningDelta(p.reasoning_delta);
     if (p.delta) cb.onDelta(p.delta);
     if (p.done) {
       settled = true;
@@ -106,6 +135,7 @@ export async function streamChat(
         latencyMs: p.latency_ms ?? 0,
         promptTokens: p.prompt_tokens,
         completionTokens: p.completion_tokens,
+        toolCalls: p.tool_calls,
       });
       void unlisten();
     }

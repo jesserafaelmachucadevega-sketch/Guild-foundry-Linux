@@ -429,6 +429,20 @@ fn cancel_map() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn active_jobs() -> &'static Mutex<HashMap<String, DownloadProgress>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, DownloadProgress>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cancel every in-flight download on app exit.
+pub fn shutdown_all() {
+    if let Ok(map) = cancel_map().lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 fn safe_gguf_name(name: &str) -> Result<String, String> {
     let base = name.trim();
     if base.is_empty() || base.starts_with('.') || base.contains('/') || base.contains('\\') {
@@ -447,6 +461,13 @@ fn safe_gguf_name(name: &str) -> Result<String, String> {
 }
 
 fn emit_progress(app: &tauri::AppHandle, p: &DownloadProgress) {
+    if let Ok(mut map) = active_jobs().lock() {
+        if matches!(p.state.as_str(), "done" | "cancelled" | "failed") {
+            map.remove(&p.job_id);
+        } else {
+            map.insert(p.job_id.clone(), p.clone());
+        }
+    }
     let _ = app.emit("model://download-progress", p);
 }
 
@@ -512,6 +533,11 @@ async fn run_download(
         .build()
         .map_err(|e| format!("HTTP client failed: {}", e))?;
     let mut req = client.get(url);
+    if let Some(tok) = crate::secrets::keyring_get("gfa-integration:huggingface") {
+        if !tok.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+        }
+    }
     if existing > 0 {
         req = req.header("Range", format!("bytes={}-", existing));
     }
@@ -519,11 +545,28 @@ async fn run_download(
         .send()
         .await
         .map_err(|e| format!("download request failed: {}", e))?;
-    let status = resp.status();
+    let mut status = resp.status();
+    // Stale partial file larger than remote: reset and retry from byte 0.
+    let mut existing = existing;
+    if status.as_u16() == 416 && existing > 0 {
+        let _ = fs::remove_file(part_path);
+        existing = 0;
+        let mut retry = client.get(url);
+        if let Some(tok) = crate::secrets::keyring_get("gfa-integration:huggingface") {
+            if !tok.trim().is_empty() {
+                retry = retry.header("Authorization", format!("Bearer {}", tok.trim()));
+            }
+        }
+        resp = retry
+            .send()
+            .await
+            .map_err(|e| format!("download retry failed: {}", e))?;
+        status = resp.status();
+    }
     if !status.is_success() {
         return Err(format!("HuggingFace returned HTTP {}", status));
     }
-    let total = expected.unwrap_or_else(|| {
+    let total = expected.filter(|&e| e > 0).unwrap_or_else(|| {
         resp.content_length()
             .map(|len| if status.as_u16() == 206 { len + existing } else { len })
             .unwrap_or(0)
@@ -570,10 +613,16 @@ async fn run_download(
             emit_progress(app, &p);
             return Ok(p);
         }
-        let chunk = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("download read failed: {}", e))?;
+        let chunk = match tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return Err(format!("download read failed: {}", e)),
+            Err(_) => {
+                if cancel.load(Ordering::SeqCst) {
+                    continue;
+                }
+                return Err("download stalled for 60 seconds — resume to continue from partial file".to_string());
+            }
+        };
         match chunk {
             Some(bytes) => {
                 file_handle
@@ -653,6 +702,12 @@ pub async fn model_download_start(
         return Err("only Hugging Face HTTPS download URLs are allowed".to_string());
     }
     let file = safe_gguf_name(&file_name)?;
+    // Reject duplicate concurrent downloads targeting the same file.
+    if let Ok(jobs) = active_jobs().lock() {
+        if let Some(existing_job) = jobs.values().find(|j| j.file == file) {
+            return Ok(existing_job.job_id.clone());
+        }
+    }
     let dir = app
         .path()
         .app_data_dir()
@@ -719,6 +774,57 @@ pub fn model_download_cancel(job_id: String) -> Result<(), String> {
         }
         None => Err("unknown or already finished download job".to_string()),
     }
+}
+
+/// Return currently active downloads so the UI can reattach progress & Cancel
+/// controls after switching tabs.
+#[tauri::command]
+pub fn model_download_list() -> Result<Vec<DownloadProgress>, String> {
+    let jobs = active_jobs()
+        .lock()
+        .map_err(|_| "download registry poisoned".to_string())?;
+    Ok(jobs.values().cloned().collect())
+}
+
+/// Delete a downloaded `.gguf` file or a leftover `.gguf.part` file inside
+/// the app's GGUF folder (or a configured GGUF folder).
+#[tauri::command(rename_all = "snake_case")]
+pub fn model_download_delete(app: tauri::AppHandle, path_or_file: String) -> Result<(), String> {
+    let raw = path_or_file.trim();
+    if raw.is_empty() {
+        return Err("file path is required".to_string());
+    }
+    let default_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("models")
+        .join("gguf");
+    let candidate = if raw.contains('/') || raw.contains('\\') {
+        std::path::PathBuf::from(raw)
+    } else {
+        default_dir.join(raw)
+    };
+    let lower = candidate.to_string_lossy().to_ascii_lowercase();
+    if !(lower.ends_with(".gguf") || lower.ends_with(".gguf.part")) {
+        return Err("refused: only .gguf or .gguf.part files can be deleted here".to_string());
+    }
+    let canon = fs::canonicalize(&candidate)
+        .map_err(|e| format!("model file not found: {}", e))?;
+    let allowed_dirs = crate::gguf::folders(&app);
+    let inside_allowed = allowed_dirs.iter().any(|d| {
+        fs::canonicalize(d)
+            .map(|cd| canon.starts_with(&cd))
+            .unwrap_or(false)
+    });
+    if !inside_allowed {
+        return Err("refused: file is outside configured GGUF model folders".to_string());
+    }
+    // Unload if currently resident.
+    let _ = crate::gguf::gguf_unload();
+    fs::remove_file(&canon).map_err(|e| format!("cannot delete file: {}", e))?;
+    let _ = crate::gguf::sync_models(&app);
+    Ok(())
 }
 
 pub fn parse_hf_tree(json: &serde_json::Value, repo: &str) -> Vec<DiscoveredFile> {

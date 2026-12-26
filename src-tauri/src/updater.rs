@@ -86,32 +86,68 @@ fn update_repo(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-/// Best-effort semver compare on the numeric segments ("1.2.10" > "1.2.9").
-/// Returns None when either side is unparseable (caller then treats it as
-/// "no usable version info").
+/// Best-effort semver compare on the numeric core ("1.2.10" > "1.2.9"),
+/// tolerating pre-release suffixes like "v0.2.0-rc1".
 fn is_newer(remote: &str, current: &str) -> Option<bool> {
-    let parse = |v: &str| -> Option<Vec<u64>> {
-        v.trim()
-            .trim_start_matches('v')
-            .split(['.', '-'])
+    let parse_core = |v: &str| -> Option<(Vec<u64>, bool)> {
+        let trimmed = v.trim().trim_start_matches('v');
+        let (core, pre) = match trimmed.split_once('-') {
+            Some((c, p)) => (c, !p.is_empty()),
+            None => (trimmed, false),
+        };
+        let nums = core
+            .split('.')
             .map(|seg| seg.parse::<u64>().ok())
-            .collect::<Option<Vec<u64>>>()
+            .collect::<Option<Vec<u64>>>()?;
+        Some((nums, pre))
     };
-    let (r, c) = (parse(remote)?, parse(current)?);
+    let ((r, r_pre), (c, c_pre)) = (parse_core(remote)?, parse_core(current)?);
     let len = r.len().max(c.len());
     for i in 0..len {
-        let (a, b) = (
-            *r.get(i).unwrap_or(&0),
-            *c.get(i).unwrap_or(&0),
-        );
+        let (a, b) = (*r.get(i).unwrap_or(&0), *c.get(i).unwrap_or(&0));
         if a != b {
             return Some(a > b);
         }
     }
-    Some(false)
+    // Same numeric core: stable release > prerelease.
+    Some(!r_pre && c_pre)
+}
+
+fn validate_repo_slug(repo: &str) -> Result<String, String> {
+    let trimmed = repo.trim();
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || p.contains("..")
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+    {
+        return Err("invalid update_repo format (expected \"owner/repo\")".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn updates_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("cannot resolve app data dir: {}", e))?
+        .join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create updates dir: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 async fn latest_release(repo: &str) -> Result<GithubRelease, String> {
+    let repo = validate_repo_slug(repo)?;
     let client = reqwest::Client::builder()
         .timeout(FEED_TIMEOUT)
         .user_agent("guild-foundry-ai-updater")
@@ -284,82 +320,120 @@ pub async fn updater_download_install(
         ));
     }
 
-    let dest = std::env::temp_dir().join(format!("guild-foundry-update-{}", asset.name));
+    let safe_asset = Path::new(&asset.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains("..") && !n.contains('/') && !n.contains('\\'))
+        .ok_or_else(|| format!("invalid update asset filename: {}", asset.name))?
+        .to_string();
+
+    // Compute SHA-256 digest and stage in private user-owned app-data/updates/ (mode 0700),
+    // never world-writable /tmp (prevents local TOCTOU swap before pkexec).
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let dir = updates_dir(&app)?;
+    let dest = dir.join(format!("guild-foundry-update-{}", safe_asset));
     std::fs::write(&dest, &bytes).map_err(|e| format!("cannot stage update file: {}", e))?;
     let size = bytes.len() as u64;
 
-    // Deliberately NOT executed here. The frontend shows this payload and
-    // requires an explicit, separate user confirmation before any install
-    // command is ever issued by the native side.
     Ok(DownloadResult {
         status: "awaiting-user-confirmation".to_string(),
         version: release.tag_name,
-        asset_name: asset.name,
+        asset_name: safe_asset,
         downloaded_to: dest.to_string_lossy().to_string(),
         size_bytes: size,
-        note: "Downloaded and staged for review. Nothing has been installed — install only after you explicitly confirm in the UI.".to_string(),
+        note: format!(
+            "Downloaded and staged privately (SHA-256: {}). Verify the checksum against the release page before confirming install.",
+            digest
+        ),
     })
 }
 
 /// Install a previously staged update after the user types the explicit
-/// confirmation. Only files staged by this updater (in temp, with the
-/// updater's prefix) are accepted. .deb uses `pkexec apt-get install`;
-/// .AppImage replaces the running AppImage path from `$APPIMAGE`.
+/// confirmation. Runs on the blocking pool so GTK never freezes while pkexec runs.
 #[tauri::command(rename_all = "snake_case")]
-pub fn updater_install_staged(path: String, confirmed: bool) -> Result<String, String> {
+pub async fn updater_install_staged(
+    app: tauri::AppHandle,
+    path: String,
+    confirmed: bool,
+) -> Result<String, String> {
     if !confirmed {
         return Err("install requires explicit typed confirmation".to_string());
     }
-    let staged = std::fs::canonicalize(path.trim())
-        .map_err(|e| format!("staged update file not found: {}", e))?;
-    let temp_root = std::fs::canonicalize(std::env::temp_dir())
-        .map_err(|e| format!("cannot resolve temp dir: {}", e))?;
-    let name = staged
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
-    if !staged.starts_with(&temp_root) || !name.starts_with("guild-foundry-update-") {
-        return Err("refused: only a staged update downloaded by the updater can be installed".to_string());
-    }
-    let lower = name.to_lowercase();
-    if lower.ends_with(".deb") {
-        let status = std::process::Command::new("pkexec")
-            .args(["apt-get", "install", "-y"])
-            .arg(&staged)
-            .status();
-        match status {
-            Ok(s) if s.success() => Ok(
-                "Update installed with apt. Restart Guild Foundry AI to use the new version.".to_string(),
-            ),
-            Ok(s) => Err(format!("apt install exited with status {}", s)),
-            Err(e) => Err(format!(
-                "Could not launch pkexec (is policykit installed?): {}. Install manually with: sudo apt install {}",
-                e,
-                staged.display()
-            )),
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let staged = std::fs::canonicalize(path.trim())
+            .map_err(|e| format!("staged update file not found: {}", e))?;
+        let updates_root = std::fs::canonicalize(updates_dir(&app)?)
+            .map_err(|e| format!("cannot resolve updates dir: {}", e))?;
+        let name = staged
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !staged.starts_with(&updates_root) || !name.starts_with("guild-foundry-update-") {
+            return Err("refused: only a staged update downloaded by the updater can be installed".to_string());
         }
-    } else if lower.ends_with(".appimage") {
-        let target = std::env::var("APPIMAGE")
-            .ok()
-            .filter(|p| Path::new(p).is_file())
-            .ok_or_else(|| {
-                "This session is not running from a packaged AppImage; install the staged file manually."
-                    .to_string()
-            })?;
-        let target_path = PathBuf::from(&target);
-        let tmp_dest = target_path.with_extension("appimage-update-tmp");
-        std::fs::copy(&staged, &tmp_dest)
-            .map_err(|e| format!("cannot copy staged AppImage: {}", e))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("cannot mark AppImage executable: {}", e))?;
-        std::fs::rename(&tmp_dest, &target_path)
-            .map_err(|e| format!("cannot replace current AppImage: {}", e))?;
-        Ok("Update copied over the current AppImage. Quit and relaunch the app to use it.".to_string())
-    } else {
-        Err("unsupported update package format (expected .deb or .AppImage)".to_string())
+        let lower = name.to_lowercase();
+        let res = if lower.ends_with(".deb") {
+            let status = std::process::Command::new("pkexec")
+                .args(["apt-get", "install", "-y"])
+                .arg(&staged)
+                .status();
+            match status {
+                Ok(s) if s.success() => Ok(
+                    "Update installed with apt. Restart Guild Foundry AI to use the new version.".to_string(),
+                ),
+                Ok(s) => Err(format!("apt install exited with status {}", s)),
+                Err(e) => Err(format!(
+                    "Could not launch pkexec (is policykit installed?): {}. Install manually with: sudo apt install {}",
+                    e,
+                    staged.display()
+                )),
+            }
+        } else if lower.ends_with(".appimage") {
+            let target = std::env::var("APPIMAGE")
+                .ok()
+                .filter(|p| Path::new(p).is_file())
+                .ok_or_else(|| {
+                    "This session is not running from a packaged AppImage; install the staged file manually."
+                        .to_string()
+                })?;
+            let target_path = PathBuf::from(&target);
+            let tmp_dest = target_path.with_extension("appimage-update-tmp");
+            std::fs::copy(&staged, &tmp_dest)
+                .map_err(|e| format!("cannot copy staged AppImage: {}", e))?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot mark AppImage executable: {}", e))?;
+            std::fs::rename(&tmp_dest, &target_path)
+                .map_err(|e| format!("cannot replace current AppImage: {}", e))?;
+            Ok("Update copied over the current AppImage. Quit and relaunch the app to use it.".to_string())
+        } else {
+            Err("unsupported update package format (expected .deb or .AppImage)".to_string())
+        };
+        if res.is_ok() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove a staged update file when the user dismisses it.
+#[tauri::command(rename_all = "snake_case")]
+pub fn updater_dismiss_staged(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let staged = match std::fs::canonicalize(path.trim()) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    let updates_root = std::fs::canonicalize(updates_dir(&app)?)
+        .map_err(|e| format!("cannot resolve updates dir: {}", e))?;
+    let name = staged.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if staged.starts_with(&updates_root) && name.starts_with("guild-foundry-update-") {
+        let _ = std::fs::remove_file(&staged);
     }
+    Ok(())
 }
 
 /// Clear any recorded postponement (e.g. the user wants to be reminded again).

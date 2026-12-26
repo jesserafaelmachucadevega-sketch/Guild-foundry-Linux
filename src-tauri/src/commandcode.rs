@@ -83,6 +83,7 @@ fn run_capture(
 ) -> Result<Captured, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        .env_clear()
         .envs(crate::terminal::sanitized_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -123,7 +124,13 @@ fn run_capture(
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {}
-            Err(e) => return Err(format!("could not wait for the Command Code CLI: {} [ECLI]", e)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(format!("could not wait for the Command Code CLI: {} [ECLI]", e));
+            }
         }
         if started.elapsed() >= deadline {
             timed_out = true;

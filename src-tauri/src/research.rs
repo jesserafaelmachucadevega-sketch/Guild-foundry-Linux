@@ -102,9 +102,14 @@ struct ResearchUpdate {
 }
 
 static JOBS: OnceLock<Mutex<HashMap<String, ResearchStatus>>> = OnceLock::new();
+static JOB_HANDLES: OnceLock<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>> = OnceLock::new();
 
 fn jobs() -> &'static Mutex<HashMap<String, ResearchStatus>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn job_handles() -> &'static Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>> {
+    JOB_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn set_status(s: ResearchStatus) {
@@ -161,7 +166,7 @@ pub fn research_start(app: tauri::AppHandle, query: String) -> Result<String, St
     }
     let app_handle = app.clone();
     let jid = job_id.clone();
-    tauri::async_runtime::spawn(async move {
+    let handle = tauri::async_runtime::spawn(async move {
         match run_pipeline(&app_handle, &jid, &q).await {
             Ok(mut s) => {
                 s.state = "done".to_string();
@@ -180,8 +185,33 @@ pub fn research_start(app: tauri::AppHandle, query: String) -> Result<String, St
                 emit_update(&app_handle, &jid, "failed", s.progress, &format!("failed: {}", e));
             }
         }
+        if let Ok(mut hs) = job_handles().lock() {
+            hs.remove(&jid);
+        }
     });
+    if let Ok(mut hs) = job_handles().lock() {
+        hs.insert(job_id.clone(), handle);
+    }
     Ok(job_id)
+}
+
+/// Cancel an in-flight research job.
+#[tauri::command(rename_all = "snake_case")]
+pub fn research_cancel(app: tauri::AppHandle, job_id: String) -> Result<(), String> {
+    if let Ok(mut hs) = job_handles().lock() {
+        if let Some(h) = hs.remove(&job_id) {
+            h.abort();
+        }
+    }
+    if let Some(mut s) = get_status(&job_id) {
+        s.state = "cancelled".to_string();
+        s.stage = "cancelled".to_string();
+        s.error = "cancelled by user".to_string();
+        set_status(s.clone());
+        persist_done(&app, &s);
+        emit_update(&app, &job_id, "cancelled", s.progress, "research cancelled");
+    }
+    Ok(())
 }
 
 fn persist_done(app: &tauri::AppHandle, s: &ResearchStatus) {
@@ -312,24 +342,29 @@ fn decode_ddg_href(href: &str) -> String {
 
 fn percent_decode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let h: String = chars.by_ref().take(2).collect();
-            if let Ok(b) = u8::from_str_radix(&h, 16) {
-                out.push(b as char);
-                continue;
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(b);
+                    i += 3;
+                    continue;
+                }
             }
-            out.push('%');
-            out.push_str(&h);
-        } else if c == '+' {
-            out.push(' ');
-        } else {
-            out.push(c);
         }
+        if raw[i] == b'+' {
+            bytes.push(b' ');
+        } else {
+            bytes.push(raw[i]);
+        }
+        i += 1;
     }
+    let decoded = String::from_utf8_lossy(&bytes).to_string();
     // uddg payloads often carry a trailing &rut=... token; strip at first &.
-    out.split('&').next().unwrap_or(&out).to_string()
+    decoded.split('&').next().unwrap_or(&decoded).to_string()
 }
 
 fn urlencoding_simple(s: &str) -> String {
@@ -345,16 +380,24 @@ fn urlencoding_simple(s: &str) -> String {
 }
 
 fn strip_tags(s: &str) -> String {
-    let re = regex::Regex::new(r"(?s)<script.*?</script>|<style.*?</style>|<[^>]+>").unwrap();
+    static RES: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
+    let (re, ws) = RES.get_or_init(|| {
+        (
+            regex::Regex::new(r"(?s)<script.*?</script>|<style.*?</style>|<[^>]+>").unwrap(),
+            regex::Regex::new(r"\s+").unwrap(),
+        )
+    });
     let t = re.replace_all(s, " ");
-    let ws = regex::Regex::new(r"\s+").unwrap();
     ws.replace_all(&t, " ").trim().to_string()
 }
 
-/// COLLECT: fetch page text (best-effort, per-page timeout, 500KB cap).
+/// COLLECT: fetch page text (best-effort, SSRF-checked, per-page timeout, 500KB cap).
 async fn stage_collect(client: &reqwest::Client, hits: &[RawHit]) -> Vec<(RawHit, String)> {
     let mut out = Vec::new();
     for hit in hits.iter().take(6) {
+        if crate::integrations::web::ensure_public_url(&hit.url).is_err() {
+            continue;
+        }
         let text = async {
             let body = client
                 .get(&hit.url)

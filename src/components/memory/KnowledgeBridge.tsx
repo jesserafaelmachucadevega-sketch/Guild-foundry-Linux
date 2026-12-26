@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useState } from 'react';
-import { invoke } from '../../lib/api';
+import { invoke, isDesktop } from '../../lib/api';
 import './memory.css';
 
 // Phase 10 — KnowledgeBridge: the cross-model shared knowledge bridge.
@@ -71,6 +71,16 @@ export function KnowledgeBridge(): React.ReactElement {
     }
   }
 
+  if (!isDesktop()) {
+    return (
+      <div className="gf-pane mem-panel">
+        <div className="gf-pwa-notice">
+          Knowledge Bridge requires the local memory database. <strong>Desktop Capability Required.</strong>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="gf-pane mem-panel">
       <div className="gf-pane-header">
@@ -84,7 +94,7 @@ export function KnowledgeBridge(): React.ReactElement {
           value={topic}
           onChange={(e) => setTopic(e.target.value)}
           placeholder="topic, e.g. deployment strategy…"
-          onKeyDown={(e) => { if (e.key === 'Enter') void synthesize(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !busy && topic.trim().length >= 2) void synthesize(); }}
         />
         <button className="gf-btn primary" disabled={busy || topic.trim().length < 2} onClick={() => void synthesize()}>
           Synthesize

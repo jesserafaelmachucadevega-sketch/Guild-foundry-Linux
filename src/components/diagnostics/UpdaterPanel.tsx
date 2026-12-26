@@ -124,10 +124,15 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
     }
   };
 
-  const dismissStaged = (): void => {
+  const dismissStaged = async (): Promise<void> => {
+    const path = staged?.downloaded_to;
+    if (path) {
+      await invoke('updater_dismiss_staged', { path }).catch(() => {});
+    }
     setStaged(null);
     setConfirmText('');
     if (phase === 'staged' || phase === 'confirm-install') setPhase('result');
+    onToast?.('Staged update dismissed');
   };
 
   const download = async (): Promise<void> => {
@@ -228,9 +233,6 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
           <button className="gf-btn" onClick={() => void postpone()}>
             Postpone
           </button>
-          <button className="gf-btn" onClick={() => void clearPostpone()} title="Clear any postponed version">
-            Un-postpone
-          </button>
         </div>
       </div>
     );
@@ -322,7 +324,7 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
               <p className="gf-info-note">{staged.note}</p>
 
               <div className="gf-row">
-                <button className="gf-btn" onClick={dismissStaged}>
+                <button className="gf-btn" onClick={() => void dismissStaged()} disabled={installing}>
                   Dismiss
                 </button>
               </div>

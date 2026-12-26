@@ -344,14 +344,18 @@ pub fn send(
         return Err("Email account has no SMTP host. Add it under Connections.".to_string());
     }
 
-    let from_name = if acc.from_name.is_empty() {
-        acc.user.clone()
-    } else {
-        acc.from_name.clone()
-    };
-    let from_mailbox: Mailbox = format!("{} <{}>", from_name, acc.user)
-        .parse()
-        .map_err(|e| format!("bad from address: {}", e))?;
+    let addr = acc
+        .user
+        .parse::<lettre::Address>()
+        .map_err(|e| format!("bad from email address: {}", e))?;
+    let from_mailbox = Mailbox::new(
+        if acc.from_name.trim().is_empty() {
+            None
+        } else {
+            Some(acc.from_name.trim().to_string())
+        },
+        addr,
+    );
 
     let mut builder = Message::builder().from(from_mailbox).subject(subject);
     for t in &to {
@@ -417,6 +421,7 @@ pub fn send(
     let transport = builder
         .map_err(|e| format!("SMTP setup failed for {}: {}", acc.smtp_host, e))?
         .port(acc.smtp_port)
+        .timeout(Some(std::time::Duration::from_secs(30)))
         .credentials(Credentials::new(acc.user.clone(), pass))
         .build();
     let receipt = transport
@@ -433,31 +438,35 @@ pub fn send(
     }))
 }
 
-/// Connections "Test" button — verifies IMAP sign-in and INBOX access.
+/// Connections "Test" button — verifies IMAP sign-in and INBOX access (runs off UI thread).
 #[tauri::command]
-pub fn email_test_connection(app: tauri::AppHandle) -> Result<AccountTest, String> {
-    let started = Instant::now();
-    let result = tauri::async_runtime::block_on(async {
-        let acc = load_account(&app)?;
-        with_session(&acc, |s| {
-            s.select("INBOX")
-                .map_err(|e| format!("INBOX not accessible: {}", e))?;
-            Ok(())
-        })?;
-        Ok::<String, String>(format!("Signed in as {} ({})", acc.user, acc.imap_host))
-    });
-    Ok(match result {
-        Ok(detail) => AccountTest {
-            ok: true,
-            layman: "Ready".to_string(),
-            detail,
-            latency_ms: started.elapsed().as_millis() as u64,
-        },
-        Err(e) => AccountTest {
-            ok: false,
-            layman: "Not connected".to_string(),
-            detail: e,
-            latency_ms: started.elapsed().as_millis() as u64,
-        },
+pub async fn email_test_connection(app: tauri::AppHandle) -> Result<AccountTest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let result = (|| -> Result<String, String> {
+            let acc = load_account(&app)?;
+            with_session(&acc, |s| {
+                s.select("INBOX")
+                    .map_err(|e| format!("INBOX not accessible: {}", e))?;
+                Ok(())
+            })?;
+            Ok(format!("Signed in as {} ({})", acc.user, acc.imap_host))
+        })();
+        Ok(match result {
+            Ok(detail) => AccountTest {
+                ok: true,
+                layman: "Ready".to_string(),
+                detail,
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
+            Err(e) => AccountTest {
+                ok: false,
+                layman: "Not connected".to_string(),
+                detail: e,
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }

@@ -39,7 +39,12 @@ export function AvatarPicker({ onToast }: { onToast: (t: string) => void }): Rea
   const pick = async (g: AvatarGender) => {
     setGender(g);
     try {
+      if (custom) {
+        await invoke('avatar_clear_custom');
+        setCustom(false);
+      }
       await invoke('settings_set', { key: AVATAR_GENDER_KEY, value: g });
+      emitAvatarChange();
       onToast(g === 'girl' ? 'Avatar: her' : 'Avatar: him');
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));

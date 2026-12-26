@@ -69,17 +69,34 @@ function defaultPrompt(key: string): string {
   return `${base}\n\n${CONTEXT_ECONOMY_PROMPT}`;
 }
 
-/** One-shot (non-streaming) agent completion with logging. */
+/** One-shot agent completion with live cancellation when user clicks Stop. */
 async function askAgent(
   cfg: LoopConfig,
   promptKey: string,
   messages: ChatMsg[],
   label: string,
 ): Promise<string> {
+  checkStop(cfg);
   const systemPrompt = cfg.getPrompt(promptKey) || defaultPrompt(promptKey);
   cfg.onLog(`[${label}] asking ${cfg.model.providerId}/${cfg.model.modelId} …`);
   return await new Promise<string>((resolve, reject) => {
     let text = '';
+    let settled = false;
+    let cancelFn: (() => void) | null = null;
+    const stopPoll = window.setInterval(() => {
+      if (!settled && cfg.shouldStop()) {
+        settled = true;
+        window.clearInterval(stopPoll);
+        cancelFn?.();
+        reject(new Error('run stopped by user'));
+      }
+    }, 250);
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(stopPoll);
+      fn();
+    };
     void streamChat(
       {
         providerId: cfg.model.providerId,
@@ -91,10 +108,16 @@ async function askAgent(
         onDelta: (d) => {
           text += d;
         },
-        onDone: () => resolve(text),
-        onError: (e) => reject(e),
+        onDone: () => done(() => resolve(text)),
+        onError: (e) => done(() => reject(e)),
+        onCancelled: () => done(() => reject(new Error('run stopped by user'))),
       },
-    ).catch(reject);
+    )
+      .then((c) => {
+        if (settled) c();
+        else cancelFn = c;
+      })
+      .catch((e) => done(() => reject(e)));
   });
 }
 
@@ -150,7 +173,13 @@ async function awaitApproval(cfg: LoopConfig, approvalId: string): Promise<boole
         .catch(() => undefined);
       if (cfg.shouldStop()) {
         window.clearInterval(timer);
-        reject(new Error('run stopped by user'));
+        if (!settled) {
+          settled = true;
+          listenerPending = false;
+          if (listener) listener();
+          void unlisten();
+          reject(new Error('run stopped by user'));
+        }
       }
     }, 3000);
     void listen<ApprovalResolvedEvent>('agent://approval-resolved', (event) => {

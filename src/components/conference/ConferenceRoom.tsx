@@ -560,6 +560,12 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
       onToast('Stop the debate before starting a new conference');
       return;
     }
+    ctrl.current.stopped = false;
+    ctrl.current.paused = false;
+    roundTexts.current = {};
+    spokenRef.current.clear();
+    stopSpeech();
+    setWinnerOpen(false);
     setPanes(participants.map(() => blankPane()));
     setPhase('idle');
     setRoundIndex(-1);
@@ -600,14 +606,20 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
     const p = parts[slot];
     const text = panes[slot]?.input.trim() ?? '';
     if (!text || !p) return;
+    if (panes[slot]?.status === 'streaming') {
+      onToast('This model is still replying — wait or stop first');
+      return;
+    }
     if (!p.providerId || !p.modelId) {
       onToast('Choose a provider and model for this participant first');
       return;
     }
     if (phase === 'running' || phase === 'paused') {
-      onToast('Debate in progress — pause or stop it to chat freely');
+      onToast('Debate in progress — stop it to chat freely');
       return;
     }
+    // Reset stopped flag from any prior stopped debate so free chat works cleanly.
+    ctrl.current.stopped = false;
     updatePane(slot, { input: '' });
     appendMessage(slot, makeMsg('user', text, slot, parts));
     const history: ChatMsg[] = [
@@ -632,6 +644,15 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
   async function sendBroadcast(): Promise<void> {
     const text = broadcast.trim();
     if (!text) return;
+    if (phase === 'running' || phase === 'paused') {
+      onToast('Debate in progress — stop it to broadcast freely');
+      return;
+    }
+    if (panes.some((pn) => pn.status === 'streaming')) {
+      onToast('A model is still replying — wait or stop first');
+      return;
+    }
+    ctrl.current.stopped = false;
     setBroadcast('');
     const parts = participantsRef.current;
     for (let s = 0; s < parts.length; s++) {

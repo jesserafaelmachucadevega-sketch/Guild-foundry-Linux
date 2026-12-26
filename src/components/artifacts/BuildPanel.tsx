@@ -67,24 +67,31 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
   const [liveLines, setLiveLines] = useState<BuildLogLine[]>([]);
   const [packaged, setPackaged] = useState(false);
   const [released, setReleased] = useState(false);
+  const [testing, setTesting] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
   const pollRef = useRef<number | null>(null);
 
   const running =
     status !== null &&
     ['queued', 'building', 'fixing', 'validating'].includes(status.state);
+  const isTerminal =
+    status !== null &&
+    ['completed', 'failed', 'halted', 'cancelled'].includes(status.state);
 
   // Live log tail via build://log events.
   useEffect(() => {
     if (!buildId || !isDesktop()) return;
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     void listen<BuildLogLine>('build://log', (ev) => {
-      if (ev.payload.build_id !== buildId) return;
+      if (cancelled || ev.payload.build_id !== buildId) return;
       setLiveLines((prev) => [...prev.slice(-400), ev.payload]);
     }).then((u) => {
-      unlisten = u;
+      if (cancelled) u();
+      else unlisten = u;
     });
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, [buildId]);
@@ -111,13 +118,13 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
   }, [buildId, onToast]);
 
   useEffect(() => {
-    if (!buildId) return;
+    if (!buildId || isTerminal) return;
     void refresh();
     pollRef.current = window.setInterval(() => void refresh(), 2000);
     return () => {
       if (pollRef.current) window.clearInterval(pollRef.current);
     };
-  }, [buildId, refresh]);
+  }, [buildId, isTerminal, refresh]);
 
   // Auto-scroll the log.
   useEffect(() => {
@@ -162,6 +169,7 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
       onToast('Enter a project root directory first.');
       return;
     }
+    setTesting(true);
     try {
       const summary = await invoke<string>('test_run', {
         project_root: projectRoot.trim(),
@@ -177,6 +185,8 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
       onToast('Test run finished — see log.');
     } catch (e) {
       onToast(`Test run failed: ${fmtErr(e)}`);
+    } finally {
+      setTesting(false);
     }
   }, [projectRoot, buildId, onToast]);
 
@@ -241,8 +251,8 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
         <button className="gf-btn" onClick={cancel} disabled={!running}>
           Cancel
         </button>
-        <button className="gf-btn" onClick={runTests}>
-          Run tests
+        <button className="gf-btn" onClick={runTests} disabled={testing}>
+          {testing ? 'Running tests…' : 'Run tests'}
         </button>
       </div>
 

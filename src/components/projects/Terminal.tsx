@@ -225,12 +225,30 @@ export function Terminal({
 
   const confirmPending = () => {
     if (!pending) return;
-    if (pending.safety === 'HIGH_RISK' && confirmText.trim() !== pending.cmd) return;
+    if ((pending.safety === 'HIGH_RISK' || pending.safety === 'CRITICAL') && confirmText.trim() !== pending.cmd) return;
     if (pending.safety === 'CRITICAL' && !ackRisk) return;
     const { cmd, args, background } = pending;
     setPending(null);
     if (background) void runBackground(cmd, args);
     else void runExec(cmd, args);
+  };
+
+  useEffect(() => {
+    if (!pending) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPending(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pending]);
+
+  const clearExited = async () => {
+    try {
+      await invoke('term_clear_exited');
+      void refreshProcs();
+    } catch (err) {
+      onToast(errMsg(err));
+    }
   };
 
   const killProc = async (id: string) => {
@@ -267,8 +285,18 @@ export function Terminal({
     <div className="gf-projects-col" style={{ flex: 1 }}>
       <div className="gf-pane-header">
         <span>Terminal</span>
-        <span className="gf-muted" style={{ fontSize: 11, textTransform: 'none', letterSpacing: 0 }}>
-          sandboxed · no shell · 60s timeout
+        <span className="gf-row" style={{ gap: 8 }}>
+          <span className="gf-muted" style={{ fontSize: 11, textTransform: 'none', letterSpacing: 0 }}>
+            sandboxed · no shell · 60s timeout
+          </span>
+          <button
+            className="gf-btn"
+            style={{ padding: '0 8px' }}
+            onClick={() => setLines([])}
+            title="Clear terminal scrollback"
+          >
+            Clear
+          </button>
         </span>
       </div>
       <div className="gf-term-scroll" ref={scrollRef}>
@@ -306,7 +334,14 @@ export function Terminal({
         </div>
       </div>
       <div style={{ borderTop: '1px solid var(--gf-border)', maxHeight: 140, overflowY: 'auto' }}>
-        <div className="gf-section-title">Processes</div>
+        <div className="gf-row" style={{ justifyContent: 'space-between', paddingRight: 8 }}>
+          <div className="gf-section-title">Processes</div>
+          {procs.some((p) => !p.running) && (
+            <button className="gf-btn" style={{ padding: '0 8px', fontSize: 11 }} onClick={() => void clearExited()}>
+              Clear exited
+            </button>
+          )}
+        </div>
         {procs.length === 0 && (
           <p className="gf-muted" style={{ padding: '0 10px 8px', fontSize: 12 }}>
             No background processes.
@@ -367,8 +402,14 @@ export function Terminal({
                   <p style={{ color: 'var(--gf-danger)' }}>
                     This command is <strong>critical</strong> — system-level or
                     irreversible. It will still run inside the project sandbox
-                    with a timeout, but double-check what it does.
+                    with a timeout. Type <code>{pending.cmd}</code> and confirm below.
                   </p>
+                  <input
+                    className="gf-input"
+                    value={confirmText}
+                    onChange={(e) => setConfirmText(e.target.value)}
+                    placeholder={pending.cmd}
+                  />
                   <label className="gf-row" style={{ marginTop: 8 }}>
                     <input
                       type="checkbox"
@@ -388,7 +429,8 @@ export function Terminal({
                 className="gf-btn primary"
                 onClick={confirmPending}
                 disabled={
-                  (pending.safety === 'HIGH_RISK' && confirmText.trim() !== pending.cmd) ||
+                  ((pending.safety === 'HIGH_RISK' || pending.safety === 'CRITICAL') &&
+                    confirmText.trim() !== pending.cmd) ||
                   (pending.safety === 'CRITICAL' && !ackRisk)
                 }
               >

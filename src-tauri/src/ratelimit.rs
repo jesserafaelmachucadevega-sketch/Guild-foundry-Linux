@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let conn =
         Connection::open(crate::secrets::db_path(app)?).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS rate_usage (
             provider_id TEXT NOT NULL,
@@ -70,8 +71,8 @@ fn load_limits(app: &tauri::AppHandle, provider_id: &str) -> Limits {
     // OpenRouter's enhanced free tier: 20 req/min, 1,000 req/day.
     let key = |s: &str| format!("ratelimit.{}.{}", provider_id, s);
     Limits {
-        per_minute: get_setting(app, &key("per_minute")).unwrap_or(20),
-        per_day: get_setting(app, &key("per_day")).unwrap_or(1000),
+        per_minute: get_setting::<u32>(app, &key("per_minute")).unwrap_or(20).max(1),
+        per_day: get_setting::<u32>(app, &key("per_day")).unwrap_or(1000).max(1),
         enabled: get_setting(app, &key("enabled")).unwrap_or(true),
     }
 }

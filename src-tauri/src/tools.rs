@@ -861,6 +861,35 @@ fn tool_registry() -> Vec<ToolDef> {
             domain: "mcp".into(),
             ready: true,
         },
+        ToolDef {
+            name: "docs.context7_search".into(),
+            description: "Fetch up-to-date framework or library documentation via Context7 (uses saved Context7 key or public tier)."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "library": { "type": "string", "description": "Library name or /org/repo id (e.g. 'react', 'tauri', '/vercel/next.js')." },
+                    "query": { "type": "string", "description": "Specific API or topic to look up." }
+                }),
+                &["library", "query"],
+            ),
+            risk: RiskLevel::Low,
+            domain: "external_apis".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "phone.call_hangup".into(),
+            description: "End / hang up an active Twilio voice call by its Call SID (CA...)."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "call_sid": { "type": "string", "description": "Twilio Call SID (starts with CA)." }
+                }),
+                &["call_sid"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "telephony".into(),
+            ready: true,
+        },
     ]
 }
 
@@ -925,7 +954,7 @@ fn tool_domain(tool: &str) -> &str {
         "git"
     } else if tool.starts_with("mcp.") {
         "mcp"
-    } else if tool.starts_with("web.") || tool.starts_with("github.") || tool.starts_with("hf.") || tool.starts_with("email.") || tool.starts_with("calendar.") || tool.starts_with("cloud.") || tool.starts_with("inbox.") {
+    } else if tool.starts_with("web.") || tool.starts_with("docs.") || tool.starts_with("github.") || tool.starts_with("hf.") || tool.starts_with("email.") || tool.starts_with("calendar.") || tool.starts_with("cloud.") || tool.starts_with("inbox.") {
         "external_apis"
     } else if tool.starts_with("phone.") {
         "telephony"
@@ -1213,16 +1242,55 @@ fn ad_search_files(root: &str, query: &str) -> Result<serde_json::Value, String>
         .map(|paths| serde_json::json!(paths))
 }
 
+/// Shell-style quote-aware argument splitter (no shell execution).
+fn split_command_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 #[allow(dead_code)]
 fn ad_exec_command(command: &str, cwd: &str, timeout_secs: u64) -> Result<serde_json::Value, String> {
-    // Phase 4's exec_command takes (root, cmd, args, timeout) with no shell.
-    // Split the command line on whitespace: first token is the binary.
-    // Documented limitation: no quote handling — prefer simple commands.
-    let mut parts = command.split_whitespace();
+    let parts = split_command_args(command);
     let bin = parts
-        .next()
+        .first()
         .ok_or_else(|| "empty command".to_string())?;
-    let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+    let args: Vec<String> = parts[1..].to_vec();
     crate::terminal::exec_command(std::path::Path::new(cwd), bin, &args, timeout_secs).map(|o| {
         serde_json::json!({
             "stdout": o.stdout,
@@ -1234,15 +1302,15 @@ fn ad_exec_command(command: &str, cwd: &str, timeout_secs: u64) -> Result<serde_
 }
 
 #[allow(dead_code)]
-fn ad_build_start(root: &str, target: &str) -> Result<serde_json::Value, String> {
-    // build_start_impl reads its AppHandle from the engine global set by
-    // init_build_engine; fails honestly if the engine was never initialized.
+fn ad_build_start(app: &tauri::AppHandle, root: &str, target: &str) -> Result<serde_json::Value, String> {
+    let _ = crate::build::init_build_engine(app);
     crate::build::build_start_impl(std::path::Path::new(root), target)
         .map(|id| serde_json::json!({ "build_id": id }))
 }
 
 #[allow(dead_code)]
-fn ad_run_tests(root: &str) -> Result<serde_json::Value, String> {
+fn ad_run_tests(app: &tauri::AppHandle, root: &str) -> Result<serde_json::Value, String> {
+    let _ = crate::build::init_build_engine(app);
     crate::build::run_tests_impl(std::path::Path::new(root))
         .map(|summary| serde_json::json!({ "summary": summary }))
 }
@@ -1634,12 +1702,12 @@ fn tool_execute_blocking(
                 .unwrap_or("debug")
                 .to_string();
             let (root, _) = resolve_root_rel(&root, "probe")?;
-            ad_build_start(&root, &target)
+            ad_build_start(&app, &root, &target)
         }
         "test.run" => {
             let root = arg_str(&args, "project_root")?;
             let (root, _) = resolve_root_rel(&root, "probe")?;
-            ad_run_tests(&root)
+            ad_run_tests(&app, &root)
         }
         "terminal.exec" => {
             let command = arg_str(&args, "command")?;
@@ -1940,8 +2008,29 @@ fn tool_execute_blocking(
             let args_json = arguments.to_string();
             let result = tauri::async_runtime::block_on(async {
                 crate::mcp::mcp_call_tool(app.clone(), server_id, tool_name, args_json).await
-            });
-            result.map(|r| serde_json::to_value(r).unwrap_or(serde_json::json!({ "error": "failed to serialize result" })))
+            })?;
+            if result.approval_required {
+                return Err("__MCP_APPROVAL_REQUIRED__".to_string());
+            }
+            if !result.ok {
+                let err_msg = result
+                    .result
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("MCP tool call failed")
+                    .to_string();
+                return Err(err_msg);
+            }
+            Ok(serde_json::to_value(result).unwrap_or(serde_json::json!({})))
+        },
+        "docs.context7_search" => {
+            let library = arg_str(&args, "library")?;
+            let query = arg_str(&args, "query")?;
+            crate::integrations::context7_query(&library, &query)
+        },
+        "phone.call_hangup" => {
+            let call_sid = arg_str(&args, "call_sid")?;
+            crate::integrations::twilio::call_hangup(&app, &call_sid)
         },
         _ => Err(format!("tool '{}' has no dispatcher", tool)),
     }
@@ -1961,6 +2050,13 @@ fn tool_execute_blocking(
             code: "ok".to_string(),
             executed_at: chrono::Utc::now().to_rfc3339(),
         },
+        Err(ref e) if e == "__MCP_APPROVAL_REQUIRED__" => ToolResult::gate(
+            &tool,
+            "needs_approval",
+            "MCP tool call requires approval under the Permission Center",
+            true,
+            false,
+        ),
         Err(e) => {
             let bad_args = e.starts_with("missing or invalid")
                 || e.starts_with("path is required")

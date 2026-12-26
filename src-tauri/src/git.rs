@@ -70,8 +70,10 @@ async fn run_git(root: &Path, args: &[&str]) -> Result<GitOut, String> {
     ensure_git().await?;
     let root = canonical_root_checked(root)?;
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
         .current_dir(&root)
+        .kill_on_drop(true)
         // Never prompt for credentials interactively; fail fast instead.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "echo");
@@ -145,7 +147,7 @@ pub async fn git_status(
         let mut chars = line.chars();
         let x = chars.next().unwrap_or(' ');
         let y = chars.next().unwrap_or(' ');
-        let path = line[3..].trim().to_string();
+        let path = line.get(3..).unwrap_or("").trim().to_string();
         files.push(GitFileStatus {
             path,
             staged: x.to_string(),
@@ -266,6 +268,71 @@ pub async fn git_stage(
     let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
     run_git(Path::new(&project_root), &refs).await?;
     Ok("staged".to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_unstage(
+    project_root: String,
+    path: Option<String>,
+) -> Result<String, String> {
+    let mut owned: Vec<String> = vec!["reset".to_string(), "HEAD".to_string()];
+    if let Some(p) = path.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if p.starts_with('/')
+            || p.starts_with('-')
+            || std::path::Path::new(p)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("invalid path for git unstage".to_string());
+        }
+        owned.push("--".to_string());
+        owned.push(p.to_string());
+    }
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    run_git(Path::new(&project_root), &refs).await?;
+    Ok("unstaged".to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_stash_list(project_root: String) -> Result<Vec<String>, String> {
+    let out = run_git(Path::new(&project_root), &["stash", "list"]).await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_stash_pop(
+    project_root: String,
+    stash_ref: Option<String>,
+) -> Result<String, String> {
+    let mut args = vec!["stash", "pop"];
+    let r = stash_ref.unwrap_or_default();
+    let trimmed = r.trim();
+    if !trimmed.is_empty() {
+        if trimmed.starts_with('-') || trimmed.contains("..") {
+            return Err("invalid stash ref".to_string());
+        }
+        args.push(trimmed);
+    }
+    let out = run_git(Path::new(&project_root), &args).await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_branch_create(
+    project_root: String,
+    name: String,
+) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") || trimmed.contains(' ') {
+        return Err("invalid branch name".to_string());
+    }
+    let out = run_git(Path::new(&project_root), &["checkout", "-b", trimmed]).await?;
+    Ok(out.stdout.trim().to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]

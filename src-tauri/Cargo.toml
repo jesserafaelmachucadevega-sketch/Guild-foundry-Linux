@@ -10,7 +10,7 @@ rust-version = "1.80"
 tauri-build = { version = "2.7.1", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.1", features = ["tray-icon", "image-png"] }
+tauri = { version = "2.12.1", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-sql = { version = "2.5.0", features = ["sqlite"] }
 tauri-plugin-store = "2.5.0"
 tauri-plugin-notification = "2.5.1"
@@ -57,6 +57,11 @@ libc = "0.2"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Optional GPU backends for in-process llama.cpp inference:
+#   npm run tauri:build:vulkan   (NVIDIA / AMD / Intel via Vulkan)
+#   npm run tauri:build:cuda     (NVIDIA CUDA toolkit)
+vulkan = ["llama-cpp-2/vulkan"]
+cuda = ["llama-cpp-2/cuda"]
 
 # `test` feature unlocks tauri::test (mock runtime) — used by the IPC wire
 # tests in src/providers.rs to exercise the real macro-generated argument

@@ -172,7 +172,12 @@ export function ToolPanel({ onToast }: Props): React.ReactElement {
 
         {manifest && (
           <div className="gf-tools-manifest">
-            <span className="gf-label">Capability manifest (session: ui)</span>
+            <div className="gf-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="gf-label" style={{ margin: 0 }}>Capability manifest (session: ui)</span>
+              <button type="button" className="gf-icon-btn" onClick={() => setManifest(null)} title="Close manifest">
+                ✕
+              </button>
+            </div>
             {(
               [
                 ['Available', manifest.available],
@@ -220,8 +225,8 @@ export function ToolPanel({ onToast }: Props): React.ReactElement {
                       {t.ready ? (
                         <span className="gf-badge ok">ready</span>
                       ) : (
-                        <span className="gf-badge idle" title="Backing module pending (Phase 4/8)">
-                          pending
+                        <span className="gf-badge idle" title="Backing service or account not configured yet">
+                          unavailable
                         </span>
                       )}
                     </td>

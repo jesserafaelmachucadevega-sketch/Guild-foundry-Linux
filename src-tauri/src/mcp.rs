@@ -47,7 +47,12 @@ const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:18793/oauth/callback";
 /// announces the newest entry and adopts whatever the server answers with as
 /// long as it is on this list (MCP revision negotiation); anything else is a
 /// hard error rather than a silent mismatch.
-const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 /// The version we announce: the newest one we support.
 const PROTOCOL_VERSION: &str = SUPPORTED_PROTOCOL_VERSIONS[0];
 const CLIENT_NAME: &str = "guild-foundry-ai";
@@ -623,6 +628,13 @@ fn stdio_return(
     }
 }
 
+/// Evict and kill any warm stdio child processes belonging to `server_id`.
+pub fn stdio_evict(server_id: &str) {
+    if let Ok(mut pool) = stdio_pool().lock() {
+        pool.remove(server_id);
+    }
+}
+
 /// Kill every pooled child. Called on app exit so no process outlives the app.
 pub fn stdio_shutdown() {
     if let Ok(mut pool) = stdio_pool().lock() {
@@ -637,6 +649,9 @@ struct McpClient {
     bearer: Option<String>,
     headers: Vec<(String, String)>,
     session_id: Option<String>,
+    protocol_version: Option<String>,
+    legacy_endpoint: Option<String>,
+    legacy_sse: Option<SseReader>,
     next_id: u64,
     stdio: Option<StdioSession>,
     stdio_server_id: Option<String>,
@@ -662,6 +677,9 @@ impl McpClient {
             bearer,
             headers,
             session_id: None,
+            protocol_version: None,
+            legacy_endpoint: None,
+            legacy_sse: None,
             next_id: 0,
             stdio: None,
             stdio_server_id: None,
@@ -691,6 +709,9 @@ impl McpClient {
             bearer: None,
             headers,
             session_id: None,
+            protocol_version: info.as_ref().map(|(_, p)| p.clone()),
+            legacy_endpoint: None,
+            legacy_sse: None,
             next_id: 0,
             stdio: Some(session),
             stdio_server_id: Some(server_id.to_string()),
@@ -737,8 +758,8 @@ impl McpClient {
     }
 
     /// POST one JSON-RPC payload to the streamable endpoint: accepts both
-    /// response shapes, applies auth and the session header, and lets `.json()`
-    /// set Content-Type exactly once.
+    /// response shapes, applies auth, negotiated MCP-Protocol-Version, and
+    /// session headers, and lets `.json()` set Content-Type exactly once.
     fn post_rpc(&self, url: &str, payload: &Value) -> reqwest::RequestBuilder {
         let req = self
             .http
@@ -748,6 +769,9 @@ impl McpClient {
         let mut req = self.apply_auth(req);
         if let Some(s) = &self.session_id {
             req = req.header("Mcp-Session-Id", s);
+        }
+        if let Some(pv) = &self.protocol_version {
+            req = req.header("MCP-Protocol-Version", pv);
         }
         req
     }
@@ -862,40 +886,42 @@ impl McpClient {
         }
     }
 
-    /// Legacy HTTP+SSE (2024-11-05): GET opens the SSE stream, server sends an
-    /// `endpoint` event, client POSTs JSON-RPC there, responses arrive as
-    /// `message` events on the GET stream.
+    /// Legacy HTTP+SSE (2024-11-05): opens one persistent GET SSE stream per
+    /// client session, caches the `endpoint` URL, and reuses that SSE channel
+    /// across `initialize` -> `notifications/initialized` -> `tools/list`/`call`.
     async fn rpc_legacy_sse(
-        &self,
+        &mut self,
         payload: &Value,
         want_id: u64,
         expect_response: bool,
     ) -> Result<Option<Value>, String> {
-        let mut req = self.http.get(&self.url).header("Accept", "text/event-stream");
-        req = self.apply_auth(req);
-        let resp = tokio::time::timeout(REQUEST_DEADLINE, req.send())
-            .await
-            .map_err(|_| "MCP SSE handshake timed out".to_string())?
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("MCP SSE handshake failed: HTTP {}", resp.status()));
-        }
-        let mut reader = SseReader::new(resp);
         let deadline = SSE_IDLE_DEADLINE;
-        // 1. Wait for the `endpoint` event.
-        let endpoint: String = loop {
-            match reader.next_event(deadline).await? {
-                Some((etype, data)) if etype == "endpoint" => break data.trim().to_string(),
-                Some(_) => continue,
-                None => return Err("MCP SSE stream closed before endpoint event".to_string()),
+        if self.legacy_sse.is_none() || self.legacy_endpoint.is_none() {
+            let mut req = self.http.get(&self.url).header("Accept", "text/event-stream");
+            req = self.apply_auth(req);
+            let resp = tokio::time::timeout(REQUEST_DEADLINE, req.send())
+                .await
+                .map_err(|_| "MCP SSE handshake timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("MCP SSE handshake failed: HTTP {}", resp.status()));
             }
-        };
-        if endpoint.is_empty() {
-            return Err("MCP server sent an empty endpoint".to_string());
+            let mut reader = SseReader::new(resp);
+            let endpoint: String = loop {
+                match reader.next_event(deadline).await? {
+                    Some((etype, data)) if etype == "endpoint" => break data.trim().to_string(),
+                    Some(_) => continue,
+                    None => return Err("MCP SSE stream closed before endpoint event".to_string()),
+                }
+            };
+            if endpoint.is_empty() {
+                return Err("MCP server sent an empty endpoint".to_string());
+            }
+            let endpoint_url = resolve_url(&self.url, &endpoint)?;
+            self.legacy_endpoint = Some(endpoint_url);
+            self.legacy_sse = Some(reader);
         }
-        let endpoint_url = resolve_url(&self.url, &endpoint)?;
-        // 2. POST the JSON-RPC message. `.json()` sets Content-Type once;
-        //    setting it again would send the header twice (servers 415 on that).
+        let endpoint_url = self.legacy_endpoint.clone().unwrap();
         let preq = self.http.post(&endpoint_url).json(payload);
         let preq = self.apply_auth(preq);
         let presp = tokio::time::timeout(REQUEST_DEADLINE, preq.send())
@@ -911,7 +937,10 @@ impl McpClient {
         if !expect_response {
             return Ok(None);
         }
-        // 3. Read `message` events until the matching response id arrives.
+        let reader = self
+            .legacy_sse
+            .as_mut()
+            .ok_or_else(|| "MCP SSE stream closed".to_string())?;
         loop {
             match reader.next_event(deadline).await? {
                 Some((etype, data)) => {
@@ -924,7 +953,11 @@ impl McpClient {
                         }
                     }
                 }
-                None => return Err("MCP SSE stream closed without a response".to_string()),
+                None => {
+                    self.legacy_sse = None;
+                    self.legacy_endpoint = None;
+                    return Err("MCP SSE stream closed without a response".to_string());
+                }
             }
         }
     }
@@ -947,13 +980,18 @@ impl McpClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol.as_str()) {
+        let valid_date_rev = protocol.len() == 10
+            && protocol.as_bytes()[4] == b'-'
+            && protocol.as_bytes()[7] == b'-'
+            && protocol.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit());
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol.as_str()) && !valid_date_rev {
             return Err(format!(
                 "unsupported MCP protocol version '{}' (supported: {})",
                 protocol,
                 SUPPORTED_PROTOCOL_VERSIONS.join(", ")
             ));
         }
+        self.protocol_version = Some(protocol.clone());
         let _ = self.notify("notifications/initialized", json!({})).await;
         self.stdio_info = Some((server_info.clone(), protocol.clone()));
         Ok((server_info, protocol))
@@ -1072,6 +1110,7 @@ async fn build_mcp_client(
                                 ("grant_type", "refresh_token"),
                                 ("refresh_token", refresh_token),
                                 ("client_id", meta.oauth_client_id.as_str()),
+                                ("resource", row.url.as_str()),
                             ])
                             .send()
                             .await
@@ -1319,6 +1358,8 @@ pub async fn mcp_server_update(
         return Err(format!("MCP server not found: {}", server_id));
     }
     upsert_meta(&conn, &server_id, &input)?;
+    // Evict any warm stdio process so updated command/args/env take effect cleanly.
+    stdio_evict(&server_id);
     Ok(())
 }
 
@@ -1407,7 +1448,8 @@ pub async fn mcp_server_remove(app: tauri::AppHandle, server_id: String) -> Resu
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM mcp_server_meta WHERE server_id = ?1", [server_id.as_str()])
         .map_err(|e| e.to_string())?;
-    // Drop any credentials so a removed server leaves nothing behind.
+    // Drop any credentials and kill any warm stdio subprocess so nothing leaks.
+    stdio_evict(&server_id);
     kr_del(&format!("{}{}", BEARER_TOKEN_PREFIX, server_id));
     kr_del(&format!("{}{}", OAUTH_TOKEN_PREFIX, server_id));
     Ok(())
@@ -1524,7 +1566,15 @@ pub async fn mcp_server_enable(app: tauri::AppHandle, server_id: String) -> Resu
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_server_disable(app: tauri::AppHandle, server_id: String) -> Result<(), String> {
+    stdio_evict(&server_id);
     set_enabled(&app, &server_id, false)
+}
+
+/// Disconnect a running MCP server (evicts/kills pooled stdio subprocesses).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mcp_disconnect(server_id: String) -> Result<(), String> {
+    stdio_evict(&server_id);
+    Ok(())
 }
 
 fn set_enabled(app: &tauri::AppHandle, server_id: &str, enabled: bool) -> Result<(), String> {
@@ -1874,27 +1924,29 @@ pub async fn mcp_call_tool(
         });
     }
 
-    // 2. Global MCP domain policy from the permissions table.
-    let conn = open_db(&app)?;
-    let tool_enabled: Option<i64> = conn
-        .query_row(
-            "SELECT enabled FROM tools WHERE name = ?1 AND mcp_server = ?2",
-            params![tool_name.as_str(), server_id.as_str()],
-            |r| r.get(0),
-        )
-        .ok();
-    if tool_enabled == Some(0) {
-        let audit = audit_entry(&server_id, &tool_name, &args_json, "denied", "tool:disabled");
-        return Ok(McpCallResult {
-            ok: false,
-            result: json!({ "error": "tool is disabled in the tool registry" }),
-            is_error: true,
-            latency_ms: latency(),
-            approval_required: false,
-            audit,
-        });
-    }
-    let level = perm_get_level(&conn, "mcp");
+    // 2. Global + temporal MCP permission policy (respects perm_grant & scheduler).
+    let level = {
+        let conn = open_db(&app)?;
+        let tool_enabled: Option<i64> = conn
+            .query_row(
+                "SELECT enabled FROM tools WHERE name = ?1 AND mcp_server = ?2",
+                params![tool_name.as_str(), server_id.as_str()],
+                |r| r.get(0),
+            )
+            .ok();
+        if tool_enabled == Some(0) {
+            let audit = audit_entry(&server_id, &tool_name, &args_json, "denied", "tool:disabled");
+            return Ok(McpCallResult {
+                ok: false,
+                result: json!({ "error": "tool is disabled in the tool registry" }),
+                is_error: true,
+                latency_ms: latency(),
+                approval_required: false,
+                audit,
+            });
+        }
+        perm_get_effective_level(&conn, "", &tool_name, "mcp")
+    };
     if level == "deny" {
         let audit = audit_entry(&server_id, &tool_name, &args_json, "denied", "domain:mcp=deny");
         return Ok(McpCallResult {
@@ -1907,7 +1959,6 @@ pub async fn mcp_call_tool(
         });
     }
     if level == "ask_every_time" {
-        // The agent host / UI presents the approval UX; Phase 7 only records the policy decision.
         let audit = audit_entry(&server_id, &tool_name, &args_json, "approval_required", "domain:mcp=ask_every_time");
         return Ok(McpCallResult {
             ok: false,
@@ -1970,16 +2021,78 @@ fn redirect_uri_for(meta: &ServerMeta) -> String {
     }
 }
 
-/// Try RFC 8414 well-known discovery against the MCP server origin when the
-/// server record has no explicit OAuth endpoints configured.
+/// Try RFC 9728 Protected Resource Metadata first, then RFC 8414
+/// Authorization Server Metadata against the MCP server origin.
 async fn discover_oauth_metadata(server_url: &str) -> Option<Value> {
     let parsed = reqwest::Url::parse(server_url).ok()?;
     let host = parsed.host_str()?;
-    let origin = format!("{}://{}", parsed.scheme(), host);
-    let port_part = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
-    let well_known = format!("{}{}/.well-known/oauth-authorization-server", origin, port_part);
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
-    http.get(&well_known).send().await.ok()?.json::<Value>().await.ok()
+    let origin = format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        host,
+        parsed.port().map(|p| format!(":{}", p)).unwrap_or_default()
+    );
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+
+    // Step 1: RFC 9728 Protected Resource Metadata (MCP 2025-06-18+ standard).
+    let prm_url = format!("{}/.well-known/oauth-protected-resource", origin);
+    let mut as_origin = origin.clone();
+    if let Ok(resp) = http.get(&prm_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(doc) = resp.json::<Value>().await {
+                if let Some(first_as) = doc
+                    .get("authorization_servers")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                {
+                    as_origin = first_as.trim_end_matches('/').to_string();
+                }
+            }
+        }
+    }
+
+    // Step 2: RFC 8414 Authorization Server Metadata.
+    let well_known = format!("{}/.well-known/oauth-authorization-server", as_origin);
+    if let Ok(resp) = http.get(&well_known).send().await {
+        if resp.status().is_success() {
+            if let Ok(doc) = resp.json::<Value>().await {
+                return Some(doc);
+            }
+        }
+    }
+    None
+}
+
+/// RFC 7591 Dynamic Client Registration for remote MCP servers that support it.
+async fn dynamic_client_register(reg_endpoint: &str, redirect_uri: &str) -> Option<String> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let resp = http
+        .post(reg_endpoint)
+        .json(&json!({
+            "client_name": "Guild Foundry AI",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    body.get("client_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1988,20 +2101,49 @@ pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result
     if meta.auth_type != "oauth" {
         return Err("server is not configured for OAuth".to_string());
     }
+    let redirect = redirect_uri_for(&meta);
     let mut auth_url = meta.oauth_authorization_url.clone();
     let mut token_url = meta.oauth_token_url.clone();
-    if auth_url.is_empty() || token_url.is_empty() {
+    let mut client_id = meta.oauth_client_id.clone();
+    let mut discovered_changed = false;
+
+    if auth_url.is_empty() || token_url.is_empty() || client_id.is_empty() {
         if let Some(doc) = discover_oauth_metadata(&row.url).await {
             if auth_url.is_empty() {
-                auth_url = doc.get("authorization_endpoint").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(s) = doc.get("authorization_endpoint").and_then(|v| v.as_str()) {
+                    auth_url = s.to_string();
+                    discovered_changed = true;
+                }
             }
             if token_url.is_empty() {
-                token_url = doc.get("token_endpoint").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(s) = doc.get("token_endpoint").and_then(|v| v.as_str()) {
+                    token_url = s.to_string();
+                    discovered_changed = true;
+                }
+            }
+            if client_id.is_empty() {
+                if let Some(reg) = doc.get("registration_endpoint").and_then(|v| v.as_str()) {
+                    if let Some(cid) = dynamic_client_register(reg, &redirect).await {
+                        client_id = cid;
+                        discovered_changed = true;
+                    }
+                }
             }
         }
     }
-    if meta.oauth_client_id.is_empty() || auth_url.is_empty() || token_url.is_empty() {
+    if client_id.is_empty() || auth_url.is_empty() || token_url.is_empty() {
         return Err("OAuth is not fully configured for this server (need client id, authorization and token endpoints)".to_string());
+    }
+    // Persist discovered endpoints/client_id so callback & refresh always find them.
+    if discovered_changed {
+        if let Ok(conn) = open_db(&app) {
+            let _ = conn.execute(
+                "UPDATE mcp_server_meta
+                 SET oauth_client_id = ?1, oauth_authorization_url = ?2, oauth_token_url = ?3
+                 WHERE server_id = ?4",
+                params![client_id, auth_url, token_url, server_id],
+            );
+        }
     }
 
     // PKCE: 64-char verifier, challenge = BASE64URL(SHA256(verifier)).
@@ -2015,17 +2157,22 @@ pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize());
     let state = uuid::Uuid::new_v4().simple().to_string();
 
-    // Persist verifier in the keyring under the spec key; the payload also
-    // carries the server id so the callback only needs (state, code).
-    let payload = serde_json::to_string(&json!({ "verifier": verifier, "server_id": server_id }))
-        .map_err(|e| e.to_string())?;
+    // Persist verifier + resolved token_url & client_id in keyring under state key.
+    let payload = serde_json::to_string(&json!({
+        "verifier": verifier,
+        "server_id": server_id,
+        "token_url": token_url,
+        "client_id": client_id,
+    }))
+    .map_err(|e| e.to_string())?;
     kr_set(&format!("{}{}", OAUTH_STATE_PREFIX, state), &payload)?;
 
-    let redirect = redirect_uri_for(&meta);
+    let sep = if auth_url.contains('?') { '&' } else { '?' };
     let mut url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
+        "{}{}response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
         auth_url,
-        pct(&meta.oauth_client_id),
+        sep,
+        pct(&client_id),
         pct(&redirect),
         pct(&challenge),
         pct(&state),
@@ -2053,25 +2200,45 @@ pub async fn mcp_oauth_callback(
     if verifier.is_empty() || server_id.is_empty() {
         return Err("corrupt OAuth state — restart authentication".to_string());
     }
-    let (_row, meta) = load_server(&app, &server_id)?;
+    let (row, meta) = load_server(&app, &server_id)?;
+    let token_url = saved
+        .get("token_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta.oauth_token_url.as_str())
+        .to_string();
+    let client_id = saved
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta.oauth_client_id.as_str())
+        .to_string();
+    if token_url.is_empty() || client_id.is_empty() {
+        return Err("OAuth token endpoint or client_id is missing — reconfigure server".to_string());
+    }
     let redirect = redirect_uri_for(&meta);
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
     let resp = http
-        .post(&meta.oauth_token_url)
+        .post(&token_url)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
             ("redirect_uri", redirect.as_str()),
-            ("client_id", meta.oauth_client_id.as_str()),
+            ("client_id", client_id.as_str()),
             ("code_verifier", verifier.as_str()),
+            ("resource", row.url.as_str()),
         ])
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if let Some(err) = body.get("error") {
+    let status = resp.status();
+    let raw_body = resp.text().await.unwrap_or_default();
+    let body: Value = serde_json::from_str(&raw_body)
+        .map_err(|_| format!("token endpoint returned HTTP {}: {}", status, raw_body.chars().take(200).collect::<String>()))?;
+    if !status.is_success() || body.get("error").is_some() {
+        let err = body.get("error").and_then(|v| v.as_str()).unwrap_or("http_error");
         let desc = body.get("error_description").and_then(|v| v.as_str()).unwrap_or("");
-        return Err(format!("token exchange failed: {} {}", err, desc).trim().to_string());
+        return Err(format!("token exchange failed ({}): {} {}", status, err, desc).trim().to_string());
     }
     let access = body
         .get("access_token")
@@ -2089,6 +2256,115 @@ pub async fn mcp_oauth_callback(
         &serde_json::to_string(&stored).map_err(|e| e.to_string())?,
     )?;
     Ok(OAuthCallbackResult { ok: true, expires_in })
+}
+
+/// Normalized entry from the Official MCP Registry (`registry.modelcontextprotocol.io`).
+#[derive(Debug, Serialize)]
+pub struct RegistryServerCard {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub transport: String,
+    pub url: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub repository: String,
+}
+
+/// Browse / search the Official MCP Registry (`registry.modelcontextprotocol.io/v0/servers`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mcp_registry_search(query: Option<String>, limit: Option<u32>) -> Result<Vec<RegistryServerCard>, String> {
+    let lim = limit.unwrap_or(25).clamp(1, 50);
+    let mut url = format!("https://registry.modelcontextprotocol.io/v0/servers?limit={}", lim);
+    if let Some(q) = query.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        url.push_str(&format!("&search={}", pct(q)));
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("guild-foundry-ai/0.1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach Official MCP Registry: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Official MCP Registry returned HTTP {}", resp.status()));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid registry JSON: {}", e))?;
+    let items = body
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for item in items {
+        let srv = item.get("server").unwrap_or(&item);
+        let name = srv.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let description = srv.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let version = srv.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let repository = srv
+            .pointer("/repository/url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        // Prefer remote Streamable HTTP endpoint if advertised, else npm/pypi stdio package.
+        let mut transport = String::new();
+        let mut endpoint = String::new();
+        let mut command = String::new();
+        let mut args: Vec<String> = Vec::new();
+        if let Some(remotes) = srv.get("remotes").and_then(|v| v.as_array()) {
+            if let Some(r) = remotes.first() {
+                endpoint = r.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let rtype = r.get("type").and_then(|v| v.as_str()).unwrap_or("streamable-http");
+                transport = if rtype.contains("sse") {
+                    "sse".to_string()
+                } else {
+                    "streamable_http".to_string()
+                };
+            }
+        }
+        if endpoint.is_empty() {
+            if let Some(pkgs) = srv.get("packages").and_then(|v| v.as_array()) {
+                if let Some(pkg) = pkgs.first() {
+                    let reg_type = pkg.get("registryType").or_else(|| pkg.get("registry_type")).and_then(|v| v.as_str()).unwrap_or("");
+                    let ident = pkg.get("identifier").or_else(|| pkg.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                    if !ident.is_empty() {
+                        transport = "stdio".to_string();
+                        if reg_type.eq_ignore_ascii_case("pypi") {
+                            command = "uvx".to_string();
+                            args = vec![ident.to_string()];
+                        } else {
+                            command = "npx".to_string();
+                            args = vec!["-y".to_string(), ident.to_string()];
+                        }
+                    }
+                }
+            }
+        }
+        if transport.is_empty() {
+            continue;
+        }
+        out.push(RegistryServerCard {
+            name,
+            description,
+            version,
+            transport,
+            url: endpoint,
+            command,
+            args,
+            repository,
+        });
+    }
+    Ok(out)
 }
 
 #[tauri::command(rename_all = "snake_case")]

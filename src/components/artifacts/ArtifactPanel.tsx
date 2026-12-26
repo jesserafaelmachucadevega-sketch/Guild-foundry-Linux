@@ -61,7 +61,8 @@ export function ArtifactPanel({ onToast }: { onToast: (t: string) => void }): Re
   }, [filterBuild, onToast]);
 
   useEffect(() => {
-    void load();
+    const t = window.setTimeout(() => void load(), 250);
+    return () => window.clearTimeout(t);
   }, [load]);
 
   const verifyOne = useCallback(
@@ -91,6 +92,14 @@ export function ArtifactPanel({ onToast }: { onToast: (t: string) => void }): Re
 
   const inspectOne = useCallback(
     async (id: string) => {
+      if (inspected[id] !== undefined) {
+        setInspected((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        return;
+      }
       try {
         const r = await invoke<unknown>('artifact_get', { artifact_id: id });
         setInspected((prev) => ({ ...prev, [id]: r }));
@@ -98,7 +107,7 @@ export function ArtifactPanel({ onToast }: { onToast: (t: string) => void }): Re
         onToast(`Inspect failed: ${fmtErr(e)}`);
       }
     },
-    [onToast],
+    [inspected, onToast],
   );
 
   const create = useCallback(async () => {
@@ -178,7 +187,7 @@ export function ArtifactPanel({ onToast }: { onToast: (t: string) => void }): Re
             )}
             <span style={{ flex: 1 }} />
             <button className="gf-btn" onClick={() => void inspectOne(a.id)}>
-              Inspect
+              {detail !== undefined ? 'Hide' : 'Inspect'}
             </button>
             <button className="gf-btn" onClick={() => void verifyOne(a.id)}>
               Verify
@@ -235,6 +244,15 @@ export function ArtifactPanel({ onToast }: { onToast: (t: string) => void }): Re
         <span>Create release</span>
       </div>
       <div className="gf-build-controls">
+        <label className="gf-field">
+          <span className="gf-label">Build id</span>
+          <input
+            className="gf-input"
+            value={relBuild}
+            onChange={(e) => setRelBuild(e.target.value)}
+            placeholder="build id"
+          />
+        </label>
         <label className="gf-field" style={{ minWidth: 120 }}>
           <span className="gf-label">Version</span>
           <input

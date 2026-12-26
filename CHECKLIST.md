@@ -221,3 +221,31 @@ Rust was not compiled in this environment (no Rust toolchain / native headers he
 - Project index semantic search is not implemented (keyword + symbol ranking only); semantic memory search is implemented.
 - Live acceptance walkthrough (`docs/ACCEPTANCE-RUN.md`) still needs the user, provider keys, and a real MCP server.
 - Hosted MCP template URLs and Google/Outlook native calendar remain delegated to MCP connectors (documented in the UI).
+
+## PHASE 20 — Full Audit Repair, Symmetry Sweep & Market-Leading Upgrades (2026-12-26)
+
+Completed all P0 deploy-today fixes, Start/Stop & Open/Close lifecycle symmetry repairs,
+and Tier-1 capabilities across Rust backend and React/TypeScript frontend.
+Frontend verification in this environment: `NODE_ENV=development npm run typecheck` (clean),
+`npm run build:frontend` (clean, with Monaco & React vendor code-splitting), `python3 scripts/check_ipc.py`
+(100% IPC contract match). Rust must still be compiled and tested natively (`cargo check --all-targets && cargo test && cargo clippy --all-targets`).
+
+### P0 Blockers & Security/Reliability Fixes
+- **Tauri Asset Protocol & CSP (`Cargo.toml`, `tauri.conf.json`):** Enabled `protocol-asset` feature, `app.security.assetProtocol` scope, and `asset:` / `http(s)://asset.localhost` / `127.0.0.1:*` CSP directives so local generated images/videos/avatars render in the webview.
+- **Provider Handshakes & Streaming (`providers.rs`, `providerTemplates.ts`):** Added `azure-openai` (`api-key` header) and keyless loopback support; fixed Google Gemini (`x-goog-api-key`, `generateContent` filter, pagination, secret scrubbing), Anthropic (`/v1` dedup, consecutive same-role merge, `temperature`/`top_p` conflict), Together AI bare-array model lists, OpenRouter capabilities/headers, `max_completion_tokens` for reasoning models, UTF-8 safe raw-byte SSE buffering, and streaming usage capture before `[DONE]`. Updated 2026 provider presets (Anthropic, DeepSeek, xAI Grok, Fireworks, HF Router, Perplexity, Cohere, llama.cpp Server, vLLM/SGLang, SiliconFlow `.com`).
+- **MCP 2025-11-25 & OAuth 2.1 (`mcp.rs`, `McpPanel.tsx`):** Added `2025-11-25` + `YYYY-MM-DD` negotiation and `MCP-Protocol-Version` header; fixed legacy HTTP+SSE session persistence; evicted pooled stdio children on disable/remove/update/disconnect; implemented RFC 9728 / RFC 8414 / RFC 7591 OAuth discovery + DCR with RFC 8707 `resource`; fixed draft text inputs in `McpPanel` and added `Disconnect` + `Refresh tools` actions.
+- **Security & Process Hygiene:** Enabled SQLite WAL mode + `busy_timeout`; added SSRF guard (`ensure_public_url`) to `web.fetch` and `research.rs`; blocked sensitive host paths and capped zip inflation (16 MiB) in `document.rs`; hardened `terminal.rs` and `commandcode.rs` with `.env_clear()`, process-group kill (`setsid` + `kill(-pid, SIGKILL)`), bounded pipe draining, and shutdown hooks on `RunEvent::Exit`; fixed 64 KiB pipe deadlock in `localvoice.rs`; moved updater staging out of `/tmp` into private `app_data_dir/updates` (0700) with SHA-256 verification; wired `docs.context7_search` and `phone.call_hangup`; neutralized case-insensitive prompt injection tags and expanded secret scrubbing.
+
+### Start/Stop, Open/Close & Add/Delete Symmetry Sweep
+- **Shell & Modals:** Non-destructive Settings drawer overlay (toggle/Escape/backdrop), Command Palette `Ctrl/Cmd+K` + Escape + outside-click, FloatingWindow min+max height + viewport clamping + Escape dock, Escape handlers on modals across Connections, MCP, Git, Terminal, WinnerDialog.
+- **Voice & Media:** Fixed `stopSpeech` race and mic track leaks; kept Mute enabled during runs; fixed video skeleton sizing; added Kokoro "Use cloud" clear button and `LocalModels` / `ModelDownload` partial/file deletion + active download reattachment.
+- **Projects IDE & Panels:** Fixed Monaco diff/tab disposal; added folder selection + subtree refresh in `ProjectExplorer`; added Git Unstage, Stash List/Pop, Create Branch, and staged-only diffs; added Checkpoint Collapse + Delete; added Index watcher status + auto-stop on root change/unmount; added Terminal Clear + Clear exited + aligned CRITICAL friction; added Research Cancel, GCal Cancel/Clear client, Memory Delete, Updater Dismiss-staged cleanup, Build terminal poll stop, and clamped font-size inputs in `SystemHub`.
+
+### Tier-1 Upgrades
+- **Native Tool Calling (`providers.rs`, `chat.ts`, `toolLoop.ts`):** Structured `tools` / `tool_calls` support across OpenAI-compatible, Anthropic, Google Gemini, and Ollama providers with automatic fenced-block fallback for local models.
+- **Multimodal Vision (`providers.rs`, `chat.ts`, `AgentHarness.tsx`):** Image upload attachments sent as native multimodal content blocks (`image_url` / `inlineData` / Anthropic `image` / Ollama `images`) with pending image thumbnails.
+- **Reasoning / Thinking Traces (`providers.rs`, `chat.ts`, `ChatBubble.tsx`):** Streaming `reasoning_delta` capture (`reasoning_content` / Anthropic `thinking_delta` / Gemini `thought`) rendered in collapsible `Thinking process` accordions, plus code-block language headers with Copy buttons.
+- **Multi-Conversation Sidebar (`db.rs` v5, `harness.rs`, `AgentHarness.tsx`):** SQLite `agent_conversations` table + search, create, rename, switch, delete, and branch threads.
+- **Official MCP Registry Browser (`mcp.rs`, `McpPanel.tsx`):** Built-in search of `registry.modelcontextprotocol.io/v0/servers` with one-click prefill into Add Server.
+- **GPU Acceleration (`Cargo.toml`, `package.json`, `gguf.rs`):** Optional `vulkan` and `cuda` Cargo features (`npm run tauri:build:vulkan` / `tauri:build:cuda`) and GPU backend reporting in `gguf_status`.
+

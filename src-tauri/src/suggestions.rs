@@ -33,27 +33,14 @@ pub struct Suggestion {
 fn db_conn(app: &tauri::AppHandle) -> Result<rusqlite::Connection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let db_path = dir.join("guild-foundry-ai.db");
-    rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())
+    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = conn.execute_batch(MIGRATION_SUGGESTIONS_V3);
+    Ok(conn)
 }
 
 fn new_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("sug-{}-{}", nanos, rand_suffix())
-}
-
-fn rand_suffix() -> String {
-    // Small non-crypto suffix; uniqueness comes from the timestamp prefix.
-    let mut x: u64 = 0x9E3779B97F4A7C15;
-    for _ in 0..4 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-    }
-    format!("{:x}", x & 0xffff)
+    format!("sug-{}", uuid::Uuid::new_v4().simple())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -96,6 +83,7 @@ pub fn suggestions_recent_labels(
     limit: i64,
 ) -> Result<Vec<String>, String> {
     let conn = db_conn(&app)?;
+    let clamped = limit.clamp(1, 200);
     let mut stmt = conn
         .prepare(
             "SELECT label FROM suggestions WHERE conversation_id = ?1
@@ -103,7 +91,7 @@ pub fn suggestions_recent_labels(
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(rusqlite::params![conversation_id, limit], |row| row.get(0))
+        .query_map(rusqlite::params![conversation_id, clamped], |row| row.get(0))
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for r in rows {
@@ -169,4 +157,16 @@ pub fn suggestions_accept(app: tauri::AppHandle, id: String) -> Result<(), Strin
 #[tauri::command]
 pub fn suggestions_dismiss(app: tauri::AppHandle, id: String) -> Result<(), String> {
     set_status(&app, &id, "dismissed")
+}
+
+/// Clear all pending suggestions for a conversation (e.g. when starting a new chat).
+#[tauri::command(rename_all = "snake_case")]
+pub fn suggestions_clear(app: tauri::AppHandle, conversation_id: String) -> Result<(), String> {
+    let conn = db_conn(&app)?;
+    conn.execute(
+        "DELETE FROM suggestions WHERE conversation_id = ?1 AND status = 'pending'",
+        [conversation_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }

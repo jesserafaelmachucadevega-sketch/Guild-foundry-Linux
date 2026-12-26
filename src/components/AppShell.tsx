@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ToastMsg, ViewMode } from '../lib/types';
 import { invoke, isDesktop } from '../lib/api';
 
@@ -59,11 +59,36 @@ const PALETTE_COMMANDS: { label: string; target: NavSection }[] = [
 export function AppShell(props: Props): React.ReactElement {
   const { section, onSection, viewMode, onViewMode, connectionState, onOpenSettings } = props;
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      } else if (e.key === 'Escape' && paletteOpen) {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paletteOpen]);
+
+  useEffect(() => {
+    if (!paletteOpen) return;
+    const onClick = (e: MouseEvent) => {
+      if (paletteRef.current && !paletteRef.current.contains(e.target as Node)) {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onClick);
+    return () => window.removeEventListener('mousedown', onClick);
+  }, [paletteOpen]);
 
   const switchView = useCallback(
     async (mode: ViewMode) => {
       onViewMode(mode);
-      if (isDesktop() && mode !== 'pwa') {
+      if (isDesktop()) {
         try {
           await invoke('window_set_compact', { compact: mode === 'compact' });
         } catch {
@@ -142,8 +167,11 @@ export function AppShell(props: Props): React.ReactElement {
           </div>
         </header>
         {paletteOpen && (
-          <div className="gf-pane" style={{ borderBottom: '1px solid var(--gf-border)', padding: 8 }}>
-            <span className="gf-label">Command palette</span>
+          <div ref={paletteRef} className="gf-pane" style={{ borderBottom: '1px solid var(--gf-border)', padding: 8 }}>
+            <div className="gf-row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+              <span className="gf-label">Command palette (Ctrl+K)</span>
+              <button className="gf-icon-btn" onClick={() => setPaletteOpen(false)} aria-label="Close command palette">✕</button>
+            </div>
             <div className="gf-row" style={{ flexWrap: 'wrap' }}>
               {PALETTE_COMMANDS.map((c) => (
                 <button

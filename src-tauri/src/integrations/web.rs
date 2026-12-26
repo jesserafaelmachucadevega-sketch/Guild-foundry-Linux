@@ -6,18 +6,93 @@
 // tool never pretends a page rendered; for those, connect a browser
 // automation MCP server and call it through mcp.call_tool.
 
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Hard cap on the fetched body (2 MB) so huge pages cannot exhaust memory.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7 and link-local fe80::/10
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Block SSRF targets (loopback, RFC1918 private LAN, link-local / cloud metadata)
+/// for both initial URLs and redirect destinations.
+pub(crate) fn ensure_public_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {}", e))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("url must start with http:// or https://".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?;
+    let hl = host.to_ascii_lowercase();
+    if hl == "localhost"
+        || hl.ends_with(".localhost")
+        || hl.ends_with(".local")
+        || hl.ends_with(".internal")
+        || hl == "metadata.google.internal"
+    {
+        return Err(format!("refused: '{}' is a local/internal address", host));
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(format!("refused: '{}' resolves to a private/local IP", host));
+        }
+        return Ok(url);
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(format!(
+                    "refused: '{}' resolves to a private/local IP ({})",
+                    host,
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(url)
+}
+
 fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (compatible; guild-foundry-ai/0.1.0)")
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                if let Err(msg) = ensure_public_url(attempt.url().as_str()) {
+                    return attempt.error(msg);
+                }
+                attempt.follow()
+            }))
             .build()
             .expect("failed to build web HTTP client")
     })
@@ -30,10 +105,8 @@ pub fn fetch(
     format: Option<&str>,
     timeout_secs: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    let u = url.trim();
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("url must start with http:// or https://".to_string());
-    }
+    let checked = ensure_public_url(url)?;
+    let u = checked.as_str().to_string();
     let timeout = timeout_secs.unwrap_or(30).clamp(5, 120);
     let fmt = format.unwrap_or("text").to_lowercase();
     if !["text", "markdown", "html"].contains(&fmt.as_str()) {
@@ -43,7 +116,7 @@ pub fn fetch(
         ));
     }
     tauri::async_runtime::block_on(async move {
-        let resp = tokio::time::timeout(Duration::from_secs(timeout), http().get(u).send())
+        let resp = tokio::time::timeout(Duration::from_secs(timeout), http().get(&u).send())
             .await
             .map_err(|_| format!("request timed out after {}s", timeout))?
             .map_err(|e| format!("request failed: {}", e))?;

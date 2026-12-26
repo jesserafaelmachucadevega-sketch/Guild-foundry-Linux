@@ -121,14 +121,8 @@ export function DiagnosticsPanel({ onToast }: Props): React.ReactElement {
   const refreshProviders = useCallback(async (): Promise<void> => {
     if (!isDesktop()) return;
     try {
-      // Only attempt the network-dependent provider list when the machine
-      // reports online — offline means an honest OFFLINE state, not an
-      // ambiguous error list.
-      const net = await invoke<boolean>('diag_network');
-      if (!net) {
-        setProviders(null);
-        return;
-      }
+      // Always load configured providers — local models (Ollama, GGUF, Command Code)
+      // work even while the network is offline.
       setProviders(await getProviders());
     } catch (err) {
       onToast?.(errLabel(err));
@@ -243,13 +237,13 @@ export function DiagnosticsPanel({ onToast }: Props): React.ReactElement {
           </button>
         </div>
         <div className="gf-diag-section-body">
-          {offline ? (
-            <p className="gf-offline-note" role="status">
+          {offline && (
+            <p className="gf-offline-note" role="status" style={{ marginBottom: 8 }}>
               <span className="gf-badge err" style={{ marginRight: 8 }}>OFFLINE</span>
-              Model status needs a network connection to reach providers. It will
-              update automatically when you are back online.
+              Cloud providers are unreachable right now. Local providers (Ollama / GGUF) remain available.
             </p>
-          ) : providers === null ? (
+          )}
+          {providers === null ? (
             <p className="gf-muted">Provider list not loaded yet.</p>
           ) : providers.length === 0 ? (
             <p className="gf-muted">No providers configured.</p>

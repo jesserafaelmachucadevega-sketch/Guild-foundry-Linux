@@ -57,6 +57,9 @@ export function CheckpointPanel({
   }, [projectRoot, onToast]);
 
   useEffect(() => {
+    setSelected(null);
+    setPreview(null);
+    setChanges(null);
     void refresh();
   }, [refresh]);
 
@@ -76,6 +79,12 @@ export function CheckpointPanel({
   };
 
   const select = async (id: string, v: 'preview' | 'compare') => {
+    if (selected === id && view === v) {
+      setSelected(null);
+      setPreview(null);
+      setChanges(null);
+      return;
+    }
     setSelected(id);
     setView(v);
     setPreview(null);
@@ -94,6 +103,22 @@ export function CheckpointPanel({
         });
         setChanges(diff);
       }
+    } catch (err) {
+      onToast(errMsg(err));
+    }
+  };
+
+  const deleteSnapshot = async (id: string, label: string) => {
+    if (!window.confirm(`Permanently delete checkpoint "${label}"?`)) return;
+    try {
+      await invoke('ws_checkpoint_delete', { project_root: projectRoot, snapshot_id: id });
+      if (selected === id) {
+        setSelected(null);
+        setPreview(null);
+        setChanges(null);
+      }
+      onToast('Checkpoint deleted');
+      void refresh();
     } catch (err) {
       onToast(errMsg(err));
     }
@@ -140,13 +165,16 @@ export function CheckpointPanel({
             </div>
             <div className="gf-row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
               <button className="gf-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void select(s.id, 'preview')}>
-                Preview
+                {selected === s.id && view === 'preview' ? 'Hide preview' : 'Preview'}
               </button>
               <button className="gf-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void select(s.id, 'compare')}>
-                Compare
+                {selected === s.id && view === 'compare' ? 'Hide diff' : 'Compare'}
               </button>
               <button className="gf-btn danger" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void restore(s.id, s.label)}>
                 Restore
+              </button>
+              <button className="gf-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => void deleteSnapshot(s.id, s.label)}>
+                Delete
               </button>
             </div>
             {selected === s.id && view === 'preview' && (

@@ -90,7 +90,7 @@ I am writing regarding the above account. This letter is not an acknowledgment t
 I dispute the amount claimed. Please provide validation of the debt, including the name of the original creditor, the date of last activity, and an accounting of how the balance, interest, and fees were calculated.\n\n\
 If you can agree to a full and final settlement of [AMOUNT] paid by [DATE] / by [METHOD], and if you will confirm in writing that the remaining balance will not be sold or pursued and how the account will be reported to the credit bureaus, I am prepared to resolve this voluntarily.\n\n\
 Please direct all communication to me in writing at the address above.\n\n\
-Sincerely,\n[JESSE MACHUCA]"
+Sincerely,\n[YOUR NAME]"
                     .to_string(),
             ),
             user_supplied: false,
@@ -137,7 +137,7 @@ To whom it may concern:\n\n\
 I am not confirming that I owe this debt. This is a request for validation under the Fair Debt Collection Practices Act.\n\n\
 Please provide: (1) the name and address of the original creditor; (2) the amount you claim is owed and an itemization of the principal, interest, and fees; (3) the date of first delinquency and the date of last activity; (4) documentation that your company owns the debt or is authorized to collect it.\n\n\
 Until validation is provided, please cease all collection activity. Communication should be in writing only at the address above.\n\n\
-Sincerely,\n[JESSE MACHUCA]"
+Sincerely,\n[YOUR NAME]"
                     .to_string(),
             ),
             user_supplied: false,
@@ -183,7 +183,7 @@ I am requesting a hardship payment arrangement on the above account.\n\n\
 My circumstances: [BRIEF, HONEST STATEMENT].\n\n\
 I can commit to [AMOUNT] on the [DATE] of each month for [N] months, starting [FIRST PAYMENT DATE]. In exchange, I am asking for: (1) interest to be frozen; (2) late/over-limit fees to be waived; (3) payments to be reported as agreed; and (4) the arrangement confirmed in writing before the first payment.\n\n\
 Please send the written terms to the address above.\n\n\
-Sincerely,\n[JESSE MACHUCA]"
+Sincerely,\n[YOUR NAME]"
                     .to_string(),
             ),
             user_supplied: false,

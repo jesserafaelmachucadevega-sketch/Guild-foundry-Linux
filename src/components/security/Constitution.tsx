@@ -29,9 +29,11 @@ function splitSections(text: string): Section[] {
 
 export function Constitution(): React.ReactElement {
   const [sections, setSections] = useState<Section[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setLoading(true);
     invoke<string>('constitution_text')
       .then((text) => {
         setSections(splitSections(text ?? ''));
@@ -43,7 +45,8 @@ export function Constitution(): React.ReactElement {
             ? 'Desktop Capability Required'
             : 'Could not load the constitution',
         );
-      });
+      })
+      .finally(() => setLoading(false));
   }, []);
 
   return (
@@ -62,8 +65,9 @@ export function Constitution(): React.ReactElement {
                 <pre className="sec-const-body">{s.body.trim()}</pre>
               </section>
             ))}
-            {sections.length === 0 && (
-              <p className="gf-muted">Loading constitution…</p>
+            {loading && <p className="gf-muted">Loading constitution…</p>}
+            {!loading && sections.length === 0 && (
+              <p className="gf-muted">No constitution sections available.</p>
             )}
           </div>
         )}

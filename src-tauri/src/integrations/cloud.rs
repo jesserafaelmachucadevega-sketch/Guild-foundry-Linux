@@ -36,7 +36,7 @@ fn drive_keys(drive_id: &str) -> Vec<String> {
 
 fn server_matches(keys: &[String], name: &str) -> bool {
     let n = name.to_lowercase();
-    keys.iter().any(|k| n.contains(k.as_str())) || n.contains("drive")
+    keys.iter().any(|k| n.contains(k.as_str()))
 }
 
 fn tool_score(op: &str, tool_name: &str) -> i32 {

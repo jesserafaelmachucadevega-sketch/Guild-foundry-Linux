@@ -60,16 +60,59 @@ fn is_image_ext(ext: &str) -> bool {
 // Extraction entry points
 // ---------------------------------------------------------------------------
 
+const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+const SENSITIVE_PATH_PARTS: &[&str] = &[
+    ".ssh", ".gnupg", ".aws", ".pki", ".mozilla", ".config",
+    "id_rsa", "id_ed25519", "shadow", "sudoers", ".bashrc", ".zshrc", ".profile",
+];
+
+fn check_safe_doc_path(path: &Path, for_write: bool) -> Result<PathBuf, String> {
+    let resolved = if path.exists() {
+        fs::canonicalize(path).map_err(|e| format!("cannot resolve path: {}", e))?
+    } else if for_write {
+        let parent = path
+            .parent()
+            .ok_or_else(|| "invalid output path".to_string())?;
+        let fname = path
+            .file_name()
+            .ok_or_else(|| "output path has no filename".to_string())?;
+        let parent_canon = if parent.exists() {
+            fs::canonicalize(parent).map_err(|e| format!("cannot resolve output folder: {}", e))?
+        } else {
+            parent.to_path_buf()
+        };
+        parent_canon.join(fname)
+    } else {
+        return Err(format!("file not found: {}", path.display()));
+    };
+    let s = resolved.to_string_lossy();
+    for forbidden in ["/etc/", "/proc/", "/sys/", "/dev/", "/root/", "/boot/"] {
+        if s.starts_with(forbidden) || s == forbidden.trim_end_matches('/') {
+            return Err(format!("refused: system path '{}' is blocked by policy", resolved.display()));
+        }
+    }
+    for comp in resolved.components() {
+        if let std::path::Component::Normal(name) = comp {
+            let n = name.to_string_lossy();
+            if SENSITIVE_PATH_PARTS.contains(&n.as_ref()) {
+                return Err(format!("refused: sensitive path component '{}' is blocked", n));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub fn extract_text(path: &str, ocr_flag: Option<bool>) -> Result<Value, String> {
-    let p = Path::new(path);
+    let p = check_safe_doc_path(Path::new(path), false)?;
     if !p.is_file() {
         return Err(format!("file not found: {}", path));
     }
-    let ext = ext_of(path);
+    let ext = ext_of(&p.to_string_lossy());
     let text = if is_image_ext(&ext) && ocr_flag.unwrap_or(false) {
-        return self::ocr(path, None);
+        return self::ocr(&p.to_string_lossy(), None);
     } else {
-        extract_file(p, &ext)?
+        extract_file(&p, &ext)?
     };
     let (capped, truncated) = cap_text(&text, EXTRACT_CAP);
     Ok(json!({
@@ -114,11 +157,17 @@ fn read_zip_entry(p: &Path, name: &str) -> Result<String, String> {
     let f = fs::File::open(p).map_err(|e| e.to_string())?;
     let mut zip =
         zip::ZipArchive::new(f).map_err(|e| format!("not a valid Office/ODF file: {}", e))?;
-    let mut entry = zip
+    let entry = zip
         .by_name(name)
         .map_err(|_| format!("missing {} inside the file", name))?;
+    if entry.size() > MAX_ZIP_ENTRY_BYTES {
+        return Err(format!("archive entry '{}' exceeds 16 MiB safety cap", name));
+    }
     let mut s = String::new();
-    entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
+    entry
+        .take(MAX_ZIP_ENTRY_BYTES)
+        .read_to_string(&mut s)
+        .map_err(|e| e.to_string())?;
     Ok(s)
 }
 
@@ -477,9 +526,13 @@ pub fn convert(
     output_format: &str,
     output_path: Option<&str>,
 ) -> Result<Value, String> {
-    let src = Path::new(input_path);
+    let src_canon = check_safe_doc_path(Path::new(input_path), false)?;
+    let src = src_canon.as_path();
     if !src.is_file() {
         return Err(format!("file not found: {}", input_path));
+    }
+    if let Some(out_p) = output_path {
+        let _ = check_safe_doc_path(Path::new(out_p), true)?;
     }
     let target = output_format
         .trim()
@@ -669,12 +722,28 @@ fn markdown_to_html(md: &str) -> String {
 }
 
 fn inline_md(s: &str) -> String {
-    let bold = regex::Regex::new(r"\*\*(.+?)\*\*").unwrap();
+    static RES: std::sync::OnceLock<(regex::Regex, regex::Regex, regex::Regex)> =
+        std::sync::OnceLock::new();
+    let (bold, em, link) = RES.get_or_init(|| {
+        (
+            regex::Regex::new(r"\*\*(.+?)\*\*").unwrap(),
+            regex::Regex::new(r"\*(.+?)\*").unwrap(),
+            regex::Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap(),
+        )
+    });
     let s = bold.replace_all(s, "<strong>$1</strong>").to_string();
-    let em = regex::Regex::new(r"\*(.+?)\*").unwrap();
     let s = em.replace_all(&s, "<em>$1</em>").to_string();
-    let link = regex::Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap();
-    link.replace_all(&s, "<a href=\"$2\">$1</a>").to_string()
+    link.replace_all(&s, |caps: &regex::Captures| {
+        let text = &caps[1];
+        let href = caps[2].trim();
+        let lower = href.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") || lower.starts_with('#') {
+            format!("<a href=\"{}\">{}</a>", href, text)
+        } else {
+            text.to_string()
+        }
+    })
+    .to_string()
 }
 
 fn text_to_html(text: &str) -> String {
@@ -696,7 +765,8 @@ fn escape_html(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn ocr(path: &str, language: Option<&str>) -> Result<Value, String> {
-    let p = Path::new(path);
+    let canon = check_safe_doc_path(Path::new(path), false)?;
+    let p = canon.as_path();
     if !p.is_file() {
         return Err(format!("file not found: {}", path));
     }

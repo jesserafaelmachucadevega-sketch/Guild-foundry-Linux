@@ -4,7 +4,7 @@
 // never used for builder or conference members.
 
 import React, { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../../lib/api';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { appDataDir, join } from '@tauri-apps/api/path';
 
@@ -22,13 +22,16 @@ const DEFAULT_STILL: Record<AvatarGender, string> = {
 export const AVATAR_GENDER_KEY = 'avatar.gender';
 export const AVATAR_CUSTOM_KEY = 'avatar.custom';
 
+let avatarRevision = 0;
+
 /** Custom portrait (upload or model redesign) overrides the default. */
 async function customPortrait(): Promise<string | null> {
   try {
     const flag = await invoke<string | null>('settings_get', { key: AVATAR_CUSTOM_KEY });
     if (flag !== '1') return null;
     const dir = await appDataDir();
-    return convertFileSrc(await join(dir, 'avatars', 'custom.png'));
+    const base = convertFileSrc(await join(dir, 'avatars', 'custom.png'));
+    return `${base}${base.includes('?') ? '&' : '?'}v=${avatarRevision}`;
   } catch {
     return null;
   }
@@ -44,6 +47,7 @@ export function onAvatarChange(fn: Listener): () => void {
   };
 }
 export function emitAvatarChange(): void {
+  avatarRevision += 1;
   listeners.forEach((f) => f());
 }
 

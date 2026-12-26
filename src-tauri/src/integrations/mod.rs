@@ -588,6 +588,90 @@ async fn hf_whoami_async() -> Result<serde_json::Value, String> {
     Ok(serde_json::Value::Object(out))
 }
 
+/// Direct Context7 documentation lookup (`resolve-library-id` + `query-docs`)
+/// over Context7's Streamable HTTP MCP endpoint using the saved API key.
+pub fn context7_query(library: &str, query: &str) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::block_on(context7_query_async(library, query))
+}
+
+async fn context7_rpc(key: Option<&str>, id: u64, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json, text/event-stream")];
+    if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
+        headers.push(("CONTEXT7_API_KEY", k));
+    }
+    let (code, body) = post_json(
+        "https://mcp.context7.com/mcp",
+        &headers,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        }),
+    )
+    .await?;
+    if !(200..300).contains(&code) {
+        return Err(format!("Context7 HTTP {}: {}", code, snip(&body, 200)));
+    }
+    // Response may be direct JSON or SSE `data: {...}` lines.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+        return Ok(v);
+    }
+    for line in body.lines() {
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                return Ok(v);
+            }
+        }
+    }
+    Err("Context7 returned an unexpected response format".to_string())
+}
+
+async fn context7_query_async(library: &str, query: &str) -> Result<serde_json::Value, String> {
+    let key = stored_key("context7");
+    let lib = library.trim();
+    let q = query.trim();
+    if lib.is_empty() || q.is_empty() {
+        return Err("library and query are required".to_string());
+    }
+    let lib_id = if lib.starts_with('/') {
+        lib.to_string()
+    } else {
+        let res = context7_rpc(
+            key.as_deref(),
+            1,
+            "resolve-library-id",
+            serde_json::json!({ "libraryName": lib, "query": q }),
+        )
+        .await?;
+        let text = res
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        // Extract first `/org/repo` library id from Context7's response.
+        text.split_whitespace()
+            .find(|tok| tok.starts_with('/') && tok.matches('/').count() >= 2)
+            .map(|s| s.trim_matches(|c: char| matches!(c, '`' | ',' | '.' | ')' | '(')).to_string())
+            .unwrap_or_else(|| format!("/{}", lib))
+    };
+    let docs = context7_rpc(
+        key.as_deref(),
+        2,
+        "query-docs",
+        serde_json::json!({ "libraryId": lib_id, "query": q }),
+    )
+    .await?;
+    let text = docs
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Ok(serde_json::json!({
+        "library_id": lib_id,
+        "query": q,
+        "docs": snip(text, 12_000),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

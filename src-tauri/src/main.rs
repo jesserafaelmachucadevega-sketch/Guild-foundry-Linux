@@ -46,7 +46,7 @@ mod workspace;
 mod ratelimit;
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
 #[tauri::command]
@@ -97,13 +97,18 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { .. } = event {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
                 let app = tray.app_handle();
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = if w.is_visible().unwrap_or(true) {
                         w.hide()
                     } else {
-                        w.show()
+                        w.show().and_then(|_| w.set_focus())
                     };
                 }
             }
@@ -134,6 +139,10 @@ fn main() {
             }
             if let Err(e) = build_tray(app.handle()) {
                 eprintln!("tray setup failed: {}", e);
+            }
+            // Phase 8: initialize build engine at startup so agent tools work immediately.
+            if let Err(e) = build::init_build_engine(app.handle()) {
+                eprintln!("build engine init failed: {}", e);
             }
             // Phase 14: start the scheduled-task ticker.
             scheduler::start_ticker(app.handle().clone());
@@ -179,20 +188,26 @@ fn main() {
             workspace::ws_checkpoints,
             workspace::ws_checkpoint_preview,
             workspace::ws_checkpoint_diff,
+            workspace::ws_checkpoint_delete,
             workspace::ws_restore,
             terminal::term_exec,
             terminal::term_start,
             terminal::term_output,
             terminal::term_list,
             terminal::term_kill,
+            terminal::term_clear_exited,
             terminal::term_classify,
             git::git_status,
             git::git_diff,
             git::git_log,
             git::git_branch,
+            git::git_branch_create,
             git::git_stage,
+            git::git_unstage,
             git::git_commit,
             git::git_stash,
+            git::git_stash_list,
+            git::git_stash_pop,
             git::git_checkout,
             git::git_merge,
             git::git_remote,
@@ -232,6 +247,8 @@ fn main() {
             downloads::model_discover_files,
             downloads::model_download_start,
             downloads::model_download_cancel,
+            downloads::model_download_list,
+            downloads::model_download_delete,
             integrations::document::document_extract_upload,
             integrations::document::upload_save_b64,
             integrations::email::email_test_connection,
@@ -241,10 +258,17 @@ fn main() {
             integrations::gcal::gcal_save_client,
             integrations::gcal::gcal_status,
             integrations::gcal::gcal_connect,
+            integrations::gcal::gcal_cancel_connect,
             integrations::gcal::gcal_disconnect,
+            integrations::gcal::gcal_clear_client,
             harness::harness_thread_load,
             harness::harness_thread_save,
             harness::harness_thread_clear,
+            harness::harness_conversations_list,
+            harness::harness_conversation_create,
+            harness::harness_conversation_rename,
+            harness::harness_conversation_delete,
+            harness::harness_conversation_search,
             gguf::gguf_scan,
             gguf::gguf_set_folders,
             gguf::gguf_status,
@@ -263,6 +287,8 @@ fn main() {
             mcp::mcp_server_disable,
             mcp::mcp_server_test,
             mcp::mcp_connect,
+            mcp::mcp_disconnect,
+            mcp::mcp_registry_search,
             mcp::mcp_list_tools,
             mcp::mcp_list_resources,
             mcp::mcp_list_prompts,
@@ -303,6 +329,7 @@ fn main() {
             // Phase 10 — memory, indexing, research
             memory::memory_put,
             memory::memory_get,
+            memory::memory_delete,
             memory::memory_search,
             memory::memory_consolidate,
             memory::memory_synthesize,
@@ -325,13 +352,16 @@ fn main() {
             index::index_search,
             index::index_watch_start,
             index::index_watch_stop,
+            index::index_watch_status,
             research::research_start,
             research::research_status,
+            research::research_cancel,
             // Phase 11 — updater, diagnostics, crash recovery
             updater::updater_check,
             updater::updater_postpone,
             updater::updater_download_install,
             updater::updater_install_staged,
+            updater::updater_dismiss_staged,
             updater::updater_clear_postpone,
             diagnostics::diag_snapshot,
             diagnostics::diag_network,
@@ -363,15 +393,19 @@ fn main() {
             suggestions::suggestions_add,
             suggestions::suggestions_accept,
             suggestions::suggestions_dismiss,
+            suggestions::suggestions_clear,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Guild Foundry AI")
         .run(|_app_handle, event| {
-            // Pooled stdio MCP children and the LAN server must not outlive
-            // the app.
+            // Subprocesses, watchers, downloads, models, and LAN server must not outlive the app.
             if let tauri::RunEvent::Exit = event {
                 mcp::stdio_shutdown();
                 mobile::shutdown();
+                terminal::shutdown_all();
+                index::shutdown_all();
+                downloads::shutdown_all();
+                gguf::shutdown();
             }
         });
 }

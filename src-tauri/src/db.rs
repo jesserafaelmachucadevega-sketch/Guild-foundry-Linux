@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 use tauri::Manager;
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -189,6 +189,14 @@ fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    // Multi-conversation metadata table for Personal Agent & Projects chats.
+    if current < 5 {
+        conn.execute_batch(crate::harness::MIGRATION_HARNESS_V5)?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (5, datetime('now'))",
+            [],
+        )?;
+    }
     let _ = CURRENT_SCHEMA_VERSION;
     Ok(())
 }
@@ -200,6 +208,9 @@ pub fn init_db(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let db_path = dir.join("guild-foundry-ai.db");
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
     apply_migrations(&conn).map_err(|e| e.to_string())?;
     Ok(db_path)
 }

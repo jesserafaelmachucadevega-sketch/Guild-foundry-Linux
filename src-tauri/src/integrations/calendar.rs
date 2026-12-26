@@ -95,6 +95,13 @@ async fn dav_request(
     body: Option<&str>,
     content_type: Option<&str>,
 ) -> Result<(u16, String), String> {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let host = parsed.host_str().unwrap_or("");
+        let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+        if parsed.scheme() == "http" && !is_local {
+            return Err("refusing to send CalDAV credentials over unencrypted http:// (use https://)".to_string());
+        }
+    }
     let mut req = http()
         .request(method, url)
         .basic_auth(acc.user.clone(), Some(pass.to_string()));
@@ -252,21 +259,30 @@ fn xml_unescape(s: &str) -> String {
     regexes().2.replace_all(&s, "\n").to_string()
 }
 
-/// Extract (href, ICS text) pairs from a CalDAV multistatus response.
+/// Extract (href, ICS text) pairs from a CalDAV multistatus response,
+/// matching each `<href>` and `<calendar-data>` strictly within its own
+/// `<response>` element so responses without calendar data never shift hrefs.
 fn parse_multistatus(body: &str) -> Vec<(String, String)> {
+    static RESP_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let resp_re = RESP_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<(?:[A-Za-z]+:)?response\b[^>]*>(.*?)</(?:[A-Za-z]+:)?response\s*>")
+            .unwrap()
+    });
     let (ics_re, href_re, _) = regexes();
-    let hrefs: Vec<String> = href_re
-        .captures_iter(body)
-        .filter_map(|c| c.get(1).map(|m| xml_unescape(m.as_str()).trim().to_string()))
-        .collect();
-    let ics: Vec<String> = ics_re
-        .captures_iter(body)
-        .filter_map(|c| c.get(1).map(|m| xml_unescape(m.as_str())))
-        .collect();
-    ics.into_iter()
-        .enumerate()
-        .map(|(i, data)| (hrefs.get(i).cloned().unwrap_or_default(), data))
-        .collect()
+    let mut pairs = Vec::new();
+    for cap in resp_re.captures_iter(body) {
+        let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if let Some(ics_cap) = ics_re.captures(block) {
+            let data = xml_unescape(ics_cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+            let href = href_re
+                .captures(block)
+                .and_then(|c| c.get(1))
+                .map(|m| xml_unescape(m.as_str()).trim().to_string())
+                .unwrap_or_default();
+            pairs.push((href, data));
+        }
+    }
+    pairs
 }
 
 // ---------------------------------------------------------------------------

@@ -55,17 +55,20 @@ export function ResearchPanel(): React.ReactElement {
 
   useEffect(() => {
     if (!isDesktop()) return;
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     void listen<ResearchUpdate>('research://update', (event) => {
+      if (cancelled) return;
       const u = event.payload;
       const incomingId = u.job_id ?? u.jobId;
       if (!incomingId || incomingId !== activeJob.current) return;
       setStage(u.stage);
       setProgress(u.progress);
       setMessage(u.message);
-      if (u.stage === 'synthesize' || u.stage === 'failed') {
+      if (u.stage === 'synthesize' || u.stage === 'failed' || u.stage === 'cancelled') {
         void invoke<ResearchStatus>('research_status', { job_id: incomingId })
           .then((s) => {
+            if (cancelled) return;
             // Backend serializes snake_case (key_sentences); normalize for the UI.
             const raw = s as unknown as Record<string, unknown>;
             const results = (Array.isArray(raw.results) ? raw.results : []).map((r) => {
@@ -99,28 +102,64 @@ export function ResearchPanel(): React.ReactElement {
             setBusy(false);
           })
           .catch((e: unknown) => {
+            if (cancelled) return;
             setError(errText(e));
             setBusy(false);
           });
       }
-    }).then((u) => { unlisten = u; });
-    return () => { if (unlisten) unlisten(); };
+    }).then((u) => {
+      if (cancelled) u();
+      else unlisten = u;
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
   }, []);
 
   async function start(): Promise<void> {
+    if (busy || query.trim().length < 3) return;
     setBusy(true);
     setError('');
     setStatus(null);
     setProgress(0);
     setStage('search');
+    setMessage('');
     try {
-      const id = await invoke<string>('research_start', { query });
+      const id = await invoke<string>('research_start', { query: query.trim() });
       activeJob.current = id;
       setJobId(id);
+      // Guard against a fast failure/completion emitted before activeJob was set.
+      const snap = await invoke<Record<string, unknown>>('research_status', { job_id: id }).catch(() => null);
+      if (snap && (snap.state === 'done' || snap.state === 'failed' || snap.state === 'cancelled')) {
+        if (snap.state === 'failed') setError(String(snap.error ?? 'research failed'));
+        setBusy(false);
+      }
     } catch (e) {
       setError(e instanceof DesktopCapabilityRequired ? 'Desktop Capability Required' : errText(e));
       setBusy(false);
     }
+  }
+
+  async function cancelResearch(): Promise<void> {
+    if (!jobId) return;
+    try {
+      await invoke('research_cancel', { job_id: jobId });
+      setMessage('Cancellation requested…');
+      setBusy(false);
+    } catch (e) {
+      setError(errText(e));
+    }
+  }
+
+  if (!isDesktop()) {
+    return (
+      <div className="gf-pane mem-panel">
+        <div className="gf-pwa-notice">
+          Research requires the desktop runtime. <strong>Desktop Capability Required.</strong>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -136,11 +175,16 @@ export function ResearchPanel(): React.ReactElement {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="research query…"
-          onKeyDown={(e) => { if (e.key === 'Enter') void start(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !busy && query.trim().length >= 3) void start(); }}
         />
         <button className="gf-btn primary" disabled={busy || query.trim().length < 3} onClick={() => void start()}>
           Research
         </button>
+        {busy && jobId && (
+          <button className="gf-btn danger" onClick={() => void cancelResearch()}>
+            Cancel
+          </button>
+        )}
       </div>
 
       {(busy || stage) && (

@@ -4,7 +4,7 @@
 // uncalled `index_rebuild`, `index_search`, `index_watch_start`,
 // `index_watch_stop` backend commands.
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke, isDesktop } from '../../lib/api';
 
 interface IndexHit {
@@ -31,6 +31,31 @@ export function IndexPanel({
   const [watching, setWatching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [changes, setChanges] = useState<ExternalChange[]>([]);
+  const watchingRef = useRef(false);
+
+  useEffect(() => {
+    watchingRef.current = watching;
+  }, [watching]);
+
+  useEffect(() => {
+    setHits([]);
+    setChanges([]);
+    if (!isDesktop() || !projectRoot) return;
+    let active = true;
+    void invoke<boolean>('index_watch_status', { project_root: projectRoot })
+      .then((st) => {
+        if (active) setWatching(Boolean(st));
+      })
+      .catch(() => {
+        if (active) setWatching(false);
+      });
+    return () => {
+      active = false;
+      if (watchingRef.current && projectRoot) {
+        void invoke('index_watch_stop', { project_root: projectRoot }).catch(() => {});
+      }
+    };
+  }, [projectRoot]);
 
   useEffect(() => {
     if (!isDesktop()) return;

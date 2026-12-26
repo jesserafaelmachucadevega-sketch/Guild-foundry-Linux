@@ -113,12 +113,16 @@ export function ParticipantBar({
     };
   }, [onToast]);
 
-  // Fill empty per-slot prompts from the settings defaults, lazily.
+  // Fill empty per-slot prompts from settings defaults ONCE per slot so the
+  // user can intentionally clear a participant's prompt without it refilling.
+  const seededSlotsRef = React.useRef<Set<number>>(new Set());
   useEffect(() => {
     participants.forEach((p) => {
-      if (!p.systemPrompt) {
-        const d = promptDefaults[`conference-${p.slot + 1}`];
-        if (d) onChange(p.slot, { systemPrompt: d });
+      if (seededSlotsRef.current.has(p.slot)) return;
+      const d = promptDefaults[`conference-${p.slot + 1}`];
+      if (d) {
+        seededSlotsRef.current.add(p.slot);
+        if (!p.systemPrompt) onChange(p.slot, { systemPrompt: d });
       }
     });
   }, [participants, promptDefaults, onChange]);

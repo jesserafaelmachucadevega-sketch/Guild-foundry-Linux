@@ -167,10 +167,19 @@ pub struct CompleteResult {
     latency_ms: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub base64: String,
+}
+
+#[derive(Deserialize, Clone)]
 pub struct ChatMsg {
     role: String,
     content: String,
+    #[serde(default)]
+    images: Option<Vec<ImageAttachment>>,
 }
 
 impl ChatMsg {
@@ -179,8 +188,25 @@ impl ChatMsg {
         Self {
             role: role.to_string(),
             content: content.to_string(),
+            images: None,
         }
     }
+}
+
+/// Native tool schema sent to providers that support structured tool calling.
+#[derive(Deserialize, Serialize, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// Structured tool call returned by a provider during streaming.
+#[derive(Serialize, Clone, Debug)]
+pub struct StreamToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
 }
 
 /// camelCase: these keys come from the TypeScript ChatParams contract.
@@ -197,6 +223,8 @@ pub struct ChatParams {
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     stop: Option<Vec<String>>,
+    #[serde(default)]
+    tools: Option<Vec<ToolSpec>>,
 }
 
 #[derive(Serialize)]
@@ -204,6 +232,10 @@ struct ChunkPayload {
     stream_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<StreamToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     done: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +279,7 @@ struct RawModel {
 const KNOWN_KINDS: &[&str] = &[
     "openai",
     "openai-compatible",
+    "azure-openai",
     "anthropic",
     "google",
     "openrouter",
@@ -255,6 +288,19 @@ const KNOWN_KINDS: &[&str] = &[
     "command-code",
     "custom",
 ];
+
+fn is_loopback_url(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        .unwrap_or(false)
+}
+
+fn anthropic_base(base: &str) -> &str {
+    let b = base.trim_end_matches('/');
+    b.strip_suffix("/v1").unwrap_or(b)
+}
 
 fn default_base_url(kind: &str) -> &'static str {
     match kind {
@@ -432,7 +478,7 @@ fn net_error(e: &reqwest::Error) -> (String, String, String) {
     } else {
         ("NETWORK_ERROR", "Network request failed")
     };
-    let detail: String = msg.chars().take(300).collect();
+    let detail: String = crate::security::scrub_secrets(&msg).chars().take(300).collect();
     (raw.to_string(), layman.to_string(), detail)
 }
 
@@ -648,18 +694,14 @@ async fn fetch_and_store_models(
     cfg: &ProviderCfg,
 ) -> Result<Vec<RawModel>, (String, String, String)> {
     let key = crate::secrets::keyring_get(&provider_key_name(&cfg.id));
-    let models_url = join_url(&cfg.base_url, &cfg.models_path);
-    let models_url = if cfg.kind == "google" {
-        let k = key
-            .as_deref()
-            .ok_or_else(|| {
-                (
-                    "NO_KEY".to_string(),
-                    "API Key Missing".to_string(),
-                    "Add an API key for this provider before connecting.".to_string(),
-                )
-            })?;
-        with_query(&models_url, &[("key", k), ("pageSize", "100")])
+    let base_for_join = if cfg.kind == "anthropic" {
+        anthropic_base(&cfg.base_url)
+    } else {
+        cfg.base_url.as_str()
+    };
+    let models_url = join_url(base_for_join, &cfg.models_path);
+    let base_models_url = if cfg.kind == "google" {
+        with_query(&models_url, &[("pageSize", "100")])
             .map_err(|e| ("BAD_URL".to_string(), "Invalid endpoint URL".to_string(), e))?
     } else {
         reqwest::Url::parse(&models_url)
@@ -673,70 +715,120 @@ async fn fetch_and_store_models(
             .to_string()
     };
 
-    let mut req = http().get(&models_url);
-    match cfg.kind.as_str() {
-        "anthropic" => {
-            let k = key.as_deref().ok_or_else(|| {
-                (
-                    "NO_KEY".to_string(),
-                    "API Key Missing".to_string(),
-                    "Add an API key for this provider before connecting.".to_string(),
-                )
-            })?;
-            req = req
-                .header("x-api-key", k)
-                .header("anthropic-version", "2023-06-01");
+    let mut all_models: Vec<RawModel> = Vec::new();
+    let mut next_page_token: Option<String> = None;
+    let max_pages = if cfg.kind == "google" { 5 } else { 1 };
+
+    for _ in 0..max_pages {
+        let req_url = if let Some(pt) = next_page_token.as_deref() {
+            with_query(&base_models_url, &[("pageToken", pt)])
+                .map_err(|e| ("BAD_URL".to_string(), "Invalid endpoint URL".to_string(), e))?
+        } else {
+            base_models_url.clone()
+        };
+
+        let mut req = http().get(&req_url);
+        match cfg.kind.as_str() {
+            "anthropic" => {
+                let k = key.as_deref().ok_or_else(|| {
+                    (
+                        "NO_KEY".to_string(),
+                        "API Key Missing".to_string(),
+                        "Add an API key for this provider before connecting.".to_string(),
+                    )
+                })?;
+                req = req
+                    .header("x-api-key", k)
+                    .header("anthropic-version", "2023-06-01");
+            }
+            "google" => {
+                let k = key.as_deref().ok_or_else(|| {
+                    (
+                        "NO_KEY".to_string(),
+                        "API Key Missing".to_string(),
+                        "Add an API key for this provider before connecting.".to_string(),
+                    )
+                })?;
+                // Use x-goog-api-key header (never Authorization: Bearer, which
+                // Google reserves for OAuth2 tokens, and never ?key= in URLs).
+                req = req.header("x-goog-api-key", k);
+            }
+            "azure-openai" => {
+                let k = key.as_deref().ok_or_else(|| {
+                    (
+                        "NO_KEY".to_string(),
+                        "API Key Missing".to_string(),
+                        "Add an Azure OpenAI API key before connecting.".to_string(),
+                    )
+                })?;
+                req = req.header("api-key", k);
+            }
+            "ollama" => {}
+            _ => {
+                // Local OpenAI-compatible servers (LM Studio, Jan, llama.cpp, vLLM)
+                // do not require an API key when hosted on loopback.
+                if let Some(k) = key.as_deref().filter(|s| !s.trim().is_empty()) {
+                    req = req.header("Authorization", format!("Bearer {}", k));
+                } else if !is_loopback_url(&cfg.base_url) {
+                    return Err((
+                        "NO_KEY".to_string(),
+                        "API Key Missing".to_string(),
+                        "Add an API key for this provider before connecting.".to_string(),
+                    ));
+                }
+            }
         }
-        "ollama" => {}
-        _ => {
-            let k = key.as_deref().ok_or_else(|| {
+
+        let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
+            .await
+            .map_err(|_| {
                 (
-                    "NO_KEY".to_string(),
-                    "API Key Missing".to_string(),
-                    "Add an API key for this provider before connecting.".to_string(),
+                    "ETIMEOUT".to_string(),
+                    "Request timed out".to_string(),
+                    "The models endpoint did not answer within 30 seconds.".to_string(),
                 )
-            })?;
-            req = req.header("Authorization", format!("Bearer {}", k));
+            })?
+            .map_err(|e| net_error(&e))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let (raw, layman, detail) = http_error(status.as_u16(), &body);
+            return Err((raw, layman, detail));
+        }
+        let body: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), resp.json())
+            .await
+            .map_err(|_| {
+                (
+                    "ETIMEOUT".to_string(),
+                    "Request timed out".to_string(),
+                    "Timed out reading the model list.".to_string(),
+                )
+            })?
+            .map_err(|e| net_error(&e))?;
+
+        all_models.extend(parse_models(&cfg.kind, &body));
+        next_page_token = if cfg.kind == "google" {
+            body.get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        if next_page_token.is_none() {
+            break;
         }
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
-        .await
-        .map_err(|_| {
-            (
-                "ETIMEOUT".to_string(),
-                "Request timed out".to_string(),
-                "The models endpoint did not answer within 30 seconds.".to_string(),
-            )
-        })?
-        .map_err(|e| net_error(&e))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let (raw, layman, detail) = http_error(status.as_u16(), &body);
-        return Err((raw, layman, detail));
-    }
-    let body: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), resp.json())
-        .await
-        .map_err(|_| {
-            (
-                "ETIMEOUT".to_string(),
-                "Request timed out".to_string(),
-                "Timed out reading the model list.".to_string(),
-            )
-        })?
-        .map_err(|e| net_error(&e))?;
-
-    let models = parse_models(&cfg.kind, &body);
-    store_models(app, cfg, &models).map_err(|e| {
+    store_models(app, cfg, &all_models).map_err(|e| {
         (
             "DB_ERROR".to_string(),
             "Could not save the model catalog".to_string(),
             e,
         )
     })?;
-    Ok(models)
+    Ok(all_models)
 }
 
 fn mark_status(
@@ -775,6 +867,7 @@ pub async fn provider_handshake(
     // Local GGUF files: no endpoint, no key — verify the file list instead.
     if cfg.kind == "gguf" {
         let n = crate::gguf::sync_models(&app).unwrap_or(0);
+        let _ = mark_status(&app, &cfg, true, None);
         return Ok(HandshakeReport {
             provider_id: cfg.id,
             ok: true,
@@ -908,7 +1001,10 @@ fn openrouter_pricing(id: &str, obj: &serde_json::Value) -> &'static str {
     let pricing = &obj["pricing"];
     if pricing.is_object() {
         let zero = |v: &serde_json::Value| {
-            v.as_str().map(|s| s == "0" || s == "0.0").unwrap_or(false)
+            v.as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .map(|f| f == 0.0)
+                .unwrap_or(false)
                 || v.as_f64().map(|f| f == 0.0).unwrap_or(false)
         };
         let fields = ["prompt", "completion", "request", "image"];
@@ -945,6 +1041,7 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                     if id.is_empty() {
                         continue;
                     }
+                    let lower = id.to_ascii_lowercase();
                     out.push(RawModel {
                         id: id.to_string(),
                         name: m
@@ -953,11 +1050,15 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                             .unwrap_or(id)
                             .to_string(),
                         context_length: None,
-                        pricing: "unknown",
-                        tools: false,
-                        vision: false,
-                        reasoning: false,
-                        structured: false,
+                        pricing: "paid",
+                        tools: true,
+                        vision: true,
+                        reasoning: lower.contains("claude-3-7")
+                            || lower.contains("claude-4")
+                            || lower.contains("claude-5")
+                            || lower.contains("opus")
+                            || lower.contains("sonnet"),
+                        structured: true,
                     });
                 }
             }
@@ -965,11 +1066,18 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
         "google" => {
             if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
                 for m in arr {
+                    // Only catalog models that support generateContent (skip embeddings/AQA).
+                    if let Some(methods) = m.get("supportedGenerationMethods") {
+                        if !str_in(methods, "generateContent") {
+                            continue;
+                        }
+                    }
                     let raw = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let id = raw.strip_prefix("models/").unwrap_or(raw);
                     if id.is_empty() {
                         continue;
                     }
+                    let lower = id.to_ascii_lowercase();
                     out.push(RawModel {
                         id: id.to_string(),
                         name: m
@@ -981,10 +1089,13 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                             .get("inputTokenLimit")
                             .and_then(|v| v.as_u64()),
                         pricing: "unknown",
-                        tools: false,
-                        vision: false,
-                        reasoning: false,
-                        structured: false,
+                        tools: lower.contains("gemini"),
+                        vision: lower.contains("gemini"),
+                        reasoning: lower.contains("thinking")
+                            || lower.contains("2.5")
+                            || lower.contains("3.")
+                            || lower.contains("4-"),
+                        structured: lower.contains("gemini"),
                     });
                 }
             }
@@ -1005,7 +1116,7 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                             .to_string(),
                         context_length: None,
                         pricing: "free", // local models have no per-token cost
-                        tools: false,
+                        tools: true,
                         vision: false,
                         reasoning: false,
                         structured: false,
@@ -1014,9 +1125,13 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
             }
         }
         _ => {
-            // OpenAI-compatible listing (covers openai, openai-compatible,
-            // openrouter, custom).
-            if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+            // OpenAI-compatible listing: supports standard `{"data": [...]}`
+            // AND bare root arrays `[...]` (Together AI native REST format).
+            let arr_opt = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .or_else(|| body.as_array());
+            if let Some(arr) = arr_opt {
                 for m in arr {
                     let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     if id.is_empty() {
@@ -1029,10 +1144,23 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                         "unknown"
                     };
                     let supported = m.get("supported_parameters").unwrap_or(&serde_json::Value::Null);
+                    let input_mods = m
+                        .pointer("/architecture/input_modalities")
+                        .unwrap_or(&serde_json::Value::Null);
+                    let vision = is_openrouter
+                        && (str_in(input_mods, "image")
+                            || m.pointer("/architecture/modality")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_ascii_lowercase().contains("image"))
+                                .unwrap_or(false));
+                    let reasoning = is_openrouter
+                        && (str_in(supported, "reasoning")
+                            || str_in(supported, "include_reasoning"));
                     out.push(RawModel {
                         id: id.to_string(),
                         name: m
                             .get("name")
+                            .or_else(|| m.get("display_name"))
                             .and_then(|v| v.as_str())
                             .unwrap_or(id)
                             .to_string(),
@@ -1041,9 +1169,13 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
                             .and_then(|v| v.as_u64())
                             .or_else(|| m.get("context_window").and_then(|v| v.as_u64())),
                         pricing,
-                        tools: is_openrouter && str_in(supported, "tools"),
-                        vision: false,
-                        reasoning: false,
+                        tools: if is_openrouter {
+                            str_in(supported, "tools")
+                        } else {
+                            true
+                        },
+                        vision,
+                        reasoning,
                         structured: is_openrouter
                             && (str_in(supported, "response_format")
                                 || str_in(supported, "structured_outputs")),
@@ -1061,11 +1193,25 @@ fn store_models(
     models: &[RawModel],
 ) -> Result<(), String> {
     let mut conn = open_db(app)?;
+    // Preserve user favorites and hidden flags across handshakes/refreshes.
+    let mut saved_flags: HashMap<String, (i64, i64)> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, favorite, hidden FROM models WHERE provider_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![cfg.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for row in rows.flatten() {
+                saved_flags.insert(row.0, (row.1, row.2));
+            }
+        }
+    }
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM models WHERE provider_id = ?1", params![cfg.id])
         .map_err(|e| e.to_string())?;
     for m in models {
         let row_id = format!("{}:{}", cfg.id, m.id);
+        let (fav, hid) = saved_flags.get(&row_id).copied().unwrap_or((0, 0));
         let caps = serde_json::json!({
             "tools": m.tools,
             "vision": m.vision,
@@ -1077,7 +1223,7 @@ fn store_models(
         tx.execute(
             "INSERT OR REPLACE INTO models
              (id, provider_id, model_id, display_name, pricing_class, context_window, capabilities, favorite, hidden)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row_id,
                 cfg.id,
@@ -1085,7 +1231,9 @@ fn store_models(
                 m.name,
                 m.pricing,
                 m.context_length.map(|v| v as i64),
-                caps
+                caps,
+                fav,
+                hid,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1209,6 +1357,25 @@ pub async fn provider_refresh_models(
     provider_id: String,
 ) -> Result<Vec<ModelInfo>, String> {
     let cfg = load_provider(&app, &provider_id)?;
+    if cfg.kind == "gguf" {
+        let _ = crate::gguf::sync_models(&app);
+        let _ = mark_status(&app, &cfg, true, None);
+        return provider_list_models(app, provider_id);
+    }
+    if cfg.kind == crate::commandcode::PROVIDER_KIND {
+        let app2 = app.clone();
+        let pid = provider_id.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            let cfg2 = load_provider(&app2, &pid)?;
+            sync_commandcode_models(&app2, &cfg2)?;
+            let _ = mark_status(&app2, &cfg2, true, None);
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        res?;
+        return provider_list_models(app, provider_id);
+    }
     match fetch_and_store_models(&app, &cfg).await {
         Ok(_) => {
             let _ = mark_status(&app, &cfg, true, None);
@@ -1372,7 +1539,26 @@ fn openai_messages(messages: &[ChatMsg], params: &ChatParams) -> Vec<serde_json:
             out.push(serde_json::json!({"role": "system", "content": sys}));
             continue;
         }
-        out.push(serde_json::json!({"role": m.role, "content": m.content}));
+        let has_imgs = m.images.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+        if has_imgs {
+            let mut parts: Vec<serde_json::Value> = Vec::new();
+            if !m.content.is_empty() {
+                parts.push(serde_json::json!({"type": "text", "text": m.content}));
+            }
+            if let Some(imgs) = m.images.as_ref() {
+                for img in imgs {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.mime_type, img.base64)
+                        }
+                    }));
+                }
+            }
+            out.push(serde_json::json!({"role": m.role, "content": parts}));
+        } else {
+            out.push(serde_json::json!({"role": m.role, "content": m.content}));
+        }
     }
     if out.is_empty()
         || out
@@ -1384,6 +1570,43 @@ fn openai_messages(messages: &[ChatMsg], params: &ChatParams) -> Vec<serde_json:
         out.insert(0, serde_json::json!({"role": "system", "content": comms_contract_owned()}));
     }
     out
+}
+
+fn ollama_messages(messages: &[ChatMsg], params: &ChatParams) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut sys = params.system_prompt.clone().unwrap_or_default();
+    for m in messages {
+        if m.role == "system" {
+            if !sys.is_empty() {
+                sys.push_str("\n\n");
+            }
+            sys.push_str(&m.content);
+        }
+    }
+    with_comms_contract(&mut sys);
+    out.push(serde_json::json!({"role": "system", "content": sys}));
+    for m in messages {
+        if m.role == "system" {
+            continue;
+        }
+        let mut msg = serde_json::json!({"role": m.role, "content": m.content});
+        if let Some(imgs) = m.images.as_ref().filter(|v| !v.is_empty()) {
+            let b64s: Vec<&str> = imgs.iter().map(|i| i.base64.as_str()).collect();
+            msg["images"] = serde_json::json!(b64s);
+        }
+        out.push(msg);
+    }
+    out
+}
+
+fn uses_max_completion_tokens(model_id: &str) -> bool {
+    let m = model_id.to_ascii_lowercase();
+    let tail = m.rsplit('/').next().unwrap_or(&m);
+    tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("gpt-5")
+        || tail.starts_with("gpt-6")
 }
 
 fn build_chat_target(
@@ -1410,15 +1633,46 @@ fn build_chat_target(
                     system_parts.push(s.to_string());
                 }
             }
-            let mut msgs = Vec::new();
+            let mut msgs: Vec<serde_json::Value> = Vec::new();
             for m in messages {
-                match m.role.as_str() {
-                    "system" => system_parts.push(m.content.clone()),
-                    "assistant" => {
-                        msgs.push(serde_json::json!({"role": "assistant", "content": m.content}))
-                    }
-                    _ => msgs.push(serde_json::json!({"role": "user", "content": m.content})),
+                if m.role == "system" {
+                    system_parts.push(m.content.clone());
+                    continue;
                 }
+                let role = if m.role == "assistant" { "assistant" } else { "user" };
+                let has_imgs = m.images.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+                if m.content.trim().is_empty() && !has_imgs {
+                    continue;
+                }
+                let mut blocks: Vec<serde_json::Value> = Vec::new();
+                if let Some(imgs) = m.images.as_ref() {
+                    for img in imgs {
+                        blocks.push(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.base64
+                            }
+                        }));
+                    }
+                }
+                if !m.content.trim().is_empty() {
+                    blocks.push(serde_json::json!({"type": "text", "text": m.content}));
+                }
+                // Merge consecutive same-role messages (Anthropic rejects adjacent identical roles).
+                if let Some(prev) = msgs.last_mut() {
+                    if prev.get("role").and_then(|r| r.as_str()) == Some(role) {
+                        if let Some(arr) = prev.get_mut("content").and_then(|c| c.as_array_mut()) {
+                            arr.extend(blocks);
+                            continue;
+                        }
+                    }
+                }
+                msgs.push(serde_json::json!({"role": role, "content": blocks}));
+            }
+            if msgs.is_empty() {
+                msgs.push(serde_json::json!({"role": "user", "content": [{"type": "text", "text": "Hello"}]}));
             }
             let mut body = serde_json::json!({
                 "model": model_id,
@@ -1426,53 +1680,44 @@ fn build_chat_target(
                 "messages": msgs,
                 "stream": stream,
             });
-            if !system_parts.is_empty() {
-                // Prompt caching: the system prompt (tool defs, constitution, quota
-                // notice) is identical every turn. Marking it cacheable means the
-                // provider reuses the computed prefix instead of reprocessing and
-                // rebilling it (~90% cheaper input tokens, faster first token).
-                // OpenAI/Google cache automatically; Ollama has no per-token cost.
-                let mut joined = system_parts.join("\n\n");
-                with_comms_contract(&mut joined);
-                body["system"] = serde_json::json!([{
-                    "type": "text",
-                    "text": joined,
-                    "cache_control": {"type": "ephemeral"}
-                }]);
-            } else {
-                body["system"] = serde_json::json!([{
-                    "type": "text",
-                    "text": comms_contract_owned(),
-                    "cache_control": {"type": "ephemeral"}
-                }]);
+            let mut joined = system_parts.join("\n\n");
+            with_comms_contract(&mut joined);
+            body["system"] = serde_json::json!([{
+                "type": "text",
+                "text": joined,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+            // Prompt caching breakpoint on last text block if non-empty.
+            if let Some(last_blocks) = body["messages"]
+                .as_array_mut()
+                .and_then(|a| a.last_mut())
+                .and_then(|m| m.get_mut("content"))
+                .and_then(|c| c.as_array_mut())
+            {
+                if let Some(last_text) = last_blocks.iter_mut().rev().find(|b| {
+                    b.get("type").and_then(|t| t.as_str()) == Some("text")
+                        && !b.get("text").and_then(|t| t.as_str()).unwrap_or("").is_empty()
+                }) {
+                    last_text["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                }
             }
-            // Extend the cached prefix over conversation history: a breakpoint on
-            // the last message means next turn's identical prefix is a cache hit.
-            // The newest message is always the fresh tail — never cached itself.
-            if let Some(last) = body["messages"].as_array_mut().and_then(|a| a.last_mut()) {
-                let role = last
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("user")
-                    .to_string();
-                let content = last
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                *last = serde_json::json!({
-                    "role": role,
-                    "content": [{
-                        "type": "text",
-                        "text": content,
-                        "cache_control": {"type": "ephemeral"}
-                    }]
-                });
+            if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+                let defs: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": t.parameters,
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::json!(defs);
             }
+            // Newer Claude models reject sending both temperature and top_p.
             if let Some(t) = params.temperature {
                 body["temperature"] = serde_json::json!(t);
-            }
-            if let Some(p) = params.top_p {
+            } else if let Some(p) = params.top_p {
                 body["top_p"] = serde_json::json!(p);
             }
             if let Some(k) = params.top_k {
@@ -1484,7 +1729,7 @@ fn build_chat_target(
                 }
             }
             Ok(ChatTarget {
-                url: join_url(&cfg.base_url, "/v1/messages"),
+                url: join_url(anthropic_base(&cfg.base_url), "/v1/messages"),
                 headers: vec![
                     ("x-api-key".to_string(), k.to_string()),
                     ("anthropic-version".to_string(), "2023-06-01".to_string()),
@@ -1506,15 +1751,29 @@ fn build_chat_target(
                 }
             }
             for m in messages {
-                match m.role.as_str() {
-                    "system" => system_parts.push(m.content.clone()),
-                    "assistant" => contents.push(
-                        serde_json::json!({"role": "model", "parts": [{"text": m.content}]}),
-                    ),
-                    _ => contents.push(
-                        serde_json::json!({"role": "user", "parts": [{"text": m.content}]}),
-                    ),
+                if m.role == "system" {
+                    system_parts.push(m.content.clone());
+                    continue;
                 }
+                let role = if m.role == "assistant" { "model" } else { "user" };
+                let mut parts: Vec<serde_json::Value> = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(serde_json::json!({"text": m.content}));
+                }
+                if let Some(imgs) = m.images.as_ref() {
+                    for img in imgs {
+                        parts.push(serde_json::json!({
+                            "inline_data": {
+                                "mime_type": img.mime_type,
+                                "data": img.base64
+                            }
+                        }));
+                    }
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                contents.push(serde_json::json!({"role": role, "parts": parts}));
             }
             let mut body = serde_json::json!({ "contents": contents });
             {
@@ -1522,6 +1781,19 @@ fn build_chat_target(
                 with_comms_contract(&mut joined);
                 body["system_instruction"] =
                     serde_json::json!({"parts": [{"text": joined}]});
+            }
+            if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+                let decls: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
             }
             let mut gen = serde_json::json!({});
             if let Some(t) = params.temperature {
@@ -1550,18 +1822,22 @@ fn build_chat_target(
             } else {
                 (":generateContent", &[])
             };
-            let mut qp: Vec<(&str, &str)> = vec![("key", k)];
-            qp.extend_from_slice(extra);
-            let url = with_query(
-                &format!(
-                    "{}/models/{}{}",
-                    cfg.base_url.trim_end_matches('/'),
-                    model,
-                    suffix
-                ),
-                &qp,
-            )?;
-            Ok(ChatTarget { url, headers: vec![], body })
+            let base_endpoint = format!(
+                "{}/models/{}{}",
+                cfg.base_url.trim_end_matches('/'),
+                model,
+                suffix
+            );
+            let url = if extra.is_empty() {
+                base_endpoint
+            } else {
+                with_query(&base_endpoint, extra)?
+            };
+            Ok(ChatTarget {
+                url,
+                headers: vec![("x-goog-api-key".to_string(), k.to_string())],
+                body,
+            })
         }
         "ollama" => {
             let mut options = serde_json::json!({});
@@ -1591,12 +1867,28 @@ fn build_chat_target(
                     options["stop"] = serde_json::json!(stop);
                 }
             }
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": model_id,
-                "messages": openai_messages(messages, params),
+                "messages": ollama_messages(messages, params),
                 "stream": stream,
                 "options": options,
             });
+            if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+                let defs: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            }
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::json!(defs);
+            }
             Ok(ChatTarget {
                 url: join_url(&cfg.base_url, "/api/chat"),
                 headers: vec![],
@@ -1604,21 +1896,54 @@ fn build_chat_target(
             })
         }
         _ => {
-            // openai, openai-compatible, openrouter, custom
-            let k = key.ok_or_else(|| {
+            // openai, openai-compatible, azure-openai, openrouter, custom
+            let mut headers: Vec<(String, String)> = Vec::new();
+            if cfg.kind == "azure-openai" {
+                let k = key.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    let (r, l, d) = no_key();
+                    err_text(&r, &l, &d)
+                })?;
+                headers.push(("api-key".to_string(), k.to_string()));
+            } else if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
+                headers.push(("Authorization".to_string(), format!("Bearer {}", k)));
+            } else if !is_loopback_url(&cfg.base_url) {
                 let (r, l, d) = no_key();
-                err_text(&r, &l, &d)
-            })?;
+                return Err(err_text(&r, &l, &d));
+            }
+            if cfg.kind == "openrouter" {
+                headers.push(("HTTP-Referer".to_string(), "https://guildfoundry.ai".to_string()));
+                headers.push(("X-Title".to_string(), "Guild Foundry AI".to_string()));
+            }
             let mut body = serde_json::json!({
                 "model": model_id,
                 "messages": openai_messages(messages, params),
                 "stream": stream,
             });
+            if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+                let defs: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            }
+                        })
+                    })
+                    .collect();
+                body["tools"] = serde_json::json!(defs);
+            }
             if let Some(t) = params.temperature {
                 body["temperature"] = serde_json::json!(t);
             }
             if let Some(n) = params.max_tokens {
-                body["max_tokens"] = serde_json::json!(n);
+                if cfg.kind == "openai" && uses_max_completion_tokens(model_id) {
+                    body["max_completion_tokens"] = serde_json::json!(n);
+                } else {
+                    body["max_tokens"] = serde_json::json!(n);
+                }
             }
             if let Some(p) = params.top_p {
                 body["top_p"] = serde_json::json!(p);
@@ -1637,17 +1962,17 @@ fn build_chat_target(
                     body["stop"] = serde_json::json!(stop);
                 }
             }
-            if cfg.kind == "openai" {
+            if cfg.kind == "openai" || cfg.kind == "openrouter" {
                 if let Some(e) = params.reasoning_effort.as_deref() {
                     body["reasoning_effort"] = serde_json::json!(e);
                 }
             }
-            if stream {
+            if stream && matches!(cfg.kind.as_str(), "openai" | "openrouter" | "azure-openai") {
                 body["stream_options"] = serde_json::json!({"include_usage": true});
             }
             Ok(ChatTarget {
                 url: join_url(&cfg.base_url, "/chat/completions"),
-                headers: vec![("Authorization".to_string(), format!("Bearer {}", k))],
+                headers,
                 body,
             })
         }
@@ -1843,11 +2168,45 @@ fn stream_kind(kind: &str) -> StreamKind {
     }
 }
 
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    args_buf: String,
+}
+
 struct StreamState {
     kind: StreamKind,
     prompt_tokens: u64,
     completion_tokens: u64,
     finished: bool,
+    pending_tools: std::collections::BTreeMap<usize, PendingToolCall>,
+    ready_tools: Vec<StreamToolCall>,
+    anthropic_cur_tool: Option<usize>,
+}
+
+impl StreamState {
+    fn take_tool_calls(&mut self) -> Vec<StreamToolCall> {
+        let mut out = std::mem::take(&mut self.ready_tools);
+        for (idx, p) in std::mem::take(&mut self.pending_tools) {
+            if p.name.is_empty() {
+                continue;
+            }
+            let args = serde_json::from_str::<serde_json::Value>(&p.args_buf)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            out.push(StreamToolCall {
+                id: if p.id.is_empty() { format!("call_{}", idx) } else { p.id },
+                name: p.name,
+                arguments: args,
+            });
+        }
+        out
+    }
+}
+
+struct PayloadDelta {
+    text: Option<String>,
+    reasoning: Option<String>,
 }
 
 fn sse_error_text(obj: &serde_json::Value) -> String {
@@ -1861,8 +2220,9 @@ fn sse_error_text(obj: &serde_json::Value) -> String {
     msg.to_string()
 }
 
-/// Handle one decoded SSE/NDJSON payload. Returns Some(delta) to emit.
-fn handle_payload(state: &mut StreamState, data: &str) -> Result<Option<String>, String> {
+/// Handle one decoded SSE/NDJSON payload. Captures text delta, reasoning delta,
+/// native tool calls, and token usage (without dropping trailing usage chunks).
+fn handle_payload(state: &mut StreamState, data: &str) -> Result<PayloadDelta, String> {
     let obj: serde_json::Value =
         serde_json::from_str(data).map_err(|e| format!("unparseable stream payload: {}", e))?;
     match state.kind {
@@ -1877,12 +2237,35 @@ fn handle_payload(state: &mut StreamState, data: &str) -> Result<Option<String>,
             let delta = obj
                 .pointer("/choices/0/delta/content")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if obj.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()).is_some() {
-                state.finished = true;
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let reasoning = obj
+                .pointer("/choices/0/delta/reasoning_content")
+                .or_else(|| obj.pointer("/choices/0/delta/reasoning"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if let Some(tcs) = obj
+                .pointer("/choices/0/delta/tool_calls")
+                .and_then(|v| v.as_array())
+            {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = state.pending_tools.entry(idx).or_default();
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        entry.id = id.to_string();
+                    }
+                    if let Some(n) = tc.pointer("/function/name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        entry.name = n.to_string();
+                    }
+                    if let Some(a) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                        entry.args_buf.push_str(a);
+                    }
+                }
             }
-            Ok(if delta.is_empty() { None } else { Some(delta) })
+            // Do NOT set state.finished on finish_reason: OpenAI/OpenRouter send
+            // the `usage` chunk AFTER finish_reason (before `[DONE]`).
+            Ok(PayloadDelta { text: delta, reasoning })
         }
         StreamKind::Anthropic => {
             let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1893,29 +2276,55 @@ fn handle_payload(state: &mut StreamState, data: &str) -> Result<Option<String>,
                         .pointer("/message/usage/input_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    Ok(None)
+                    Ok(PayloadDelta { text: None, reasoning: None })
+                }
+                "content_block_start" => {
+                    if obj.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        let idx = obj.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let id = obj.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let name = obj.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        state.pending_tools.insert(idx, PendingToolCall { id, name, args_buf: String::new() });
+                        state.anthropic_cur_tool = Some(idx);
+                    }
+                    Ok(PayloadDelta { text: None, reasoning: None })
                 }
                 "content_block_delta" => {
-                    let is_text = obj.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta");
-                    let text = if is_text {
-                        obj.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("")
-                    } else {
-                        ""
-                    };
-                    Ok(if text.is_empty() { None } else { Some(text.to_string()) })
+                    let dt = obj.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                    match dt {
+                        "text_delta" => {
+                            let text = obj.pointer("/delta/text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                            Ok(PayloadDelta { text, reasoning: None })
+                        }
+                        "thinking_delta" => {
+                            let r = obj.pointer("/delta/thinking").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                            Ok(PayloadDelta { text: None, reasoning: r })
+                        }
+                        "input_json_delta" => {
+                            let idx = obj.get("index").and_then(|v| v.as_u64()).map(|u| u as usize).or(state.anthropic_cur_tool).unwrap_or(0);
+                            if let Some(frag) = obj.pointer("/delta/partial_json").and_then(|v| v.as_str()) {
+                                state.pending_tools.entry(idx).or_default().args_buf.push_str(frag);
+                            }
+                            Ok(PayloadDelta { text: None, reasoning: None })
+                        }
+                        _ => Ok(PayloadDelta { text: None, reasoning: None }),
+                    }
+                }
+                "content_block_stop" => {
+                    state.anthropic_cur_tool = None;
+                    Ok(PayloadDelta { text: None, reasoning: None })
                 }
                 "message_delta" => {
                     state.completion_tokens = obj
                         .pointer("/usage/output_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(state.completion_tokens);
-                    Ok(None)
+                    Ok(PayloadDelta { text: None, reasoning: None })
                 }
                 "message_stop" => {
                     state.finished = true;
-                    Ok(None)
+                    Ok(PayloadDelta { text: None, reasoning: None })
                 }
-                _ => Ok(None),
+                _ => Ok(PayloadDelta { text: None, reasoning: None }),
             }
         }
         StreamKind::Google => {
@@ -1923,16 +2332,31 @@ fn handle_payload(state: &mut StreamState, data: &str) -> Result<Option<String>,
                 return Err(sse_error_text(&obj));
             }
             let mut text = String::new();
+            let mut reasoning = String::new();
             if let Some(parts) = obj.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
                 for p in parts {
-                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                        text.push_str(t);
+                    if let Some(fc) = p.get("functionCall") {
+                        let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let args = fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                            let id = format!("gemini_{}", state.ready_tools.len());
+                            state.ready_tools.push(StreamToolCall { id, name, arguments: args });
+                        }
+                    } else if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                        if p.get("thought").and_then(|b| b.as_bool()).unwrap_or(false) {
+                            reasoning.push_str(t);
+                        } else {
+                            text.push_str(t);
+                        }
                     }
                 }
             }
             state.prompt_tokens = obj.pointer("/usageMetadata/promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(state.prompt_tokens);
             state.completion_tokens = obj.pointer("/usageMetadata/candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(state.completion_tokens);
-            Ok(if text.is_empty() { None } else { Some(text) })
+            Ok(PayloadDelta {
+                text: if text.is_empty() { None } else { Some(text) },
+                reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+            })
         }
         StreamKind::Ollama => {
             if let Some(e) = obj.get("error").and_then(|v| v.as_str()) {
@@ -1941,14 +2365,29 @@ fn handle_payload(state: &mut StreamState, data: &str) -> Result<Option<String>,
             let text = obj
                 .pointer("/message/content")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let reasoning = obj
+                .pointer("/message/thinking")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if let Some(tcs) = obj.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if !name.is_empty() {
+                        let args = tc.pointer("/function/arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let id = format!("ollama_{}", state.ready_tools.len());
+                        state.ready_tools.push(StreamToolCall { id, name, arguments: args });
+                    }
+                }
+            }
             if obj.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
                 state.prompt_tokens = obj.get("prompt_eval_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 state.completion_tokens = obj.get("eval_count").and_then(|v| v.as_u64()).unwrap_or(0);
                 state.finished = true;
             }
-            Ok(if text.is_empty() { None } else { Some(text) })
+            Ok(PayloadDelta { text, reasoning })
         }
     }
 }
@@ -1982,16 +2421,15 @@ async fn run_stream(
         })
         .await
         .map_err(|e| e.to_string())?;
-        // Local models are free, but their token counts belong in the ledger.
+        // Local models are free, but their token counts belong in the ledger + diagnostics.
         if let Ok((pt, ct)) = &result {
+            record_tokens(*pt, *ct);
             crate::cost::record(&app, &cfg.id, model_id, *pt, *ct);
         }
         return result.map(|_| ());
     }
 
-    // Command Code CLI: one blocking headless run on the blocking pool. The
-    // answer is emitted as a single delta, then the stream closes carrying the
-    // CLI's real token counts. Cancelling kills the child process.
+    // Command Code CLI: one blocking headless run on the blocking pool.
     if cfg.kind == crate::commandcode::PROVIDER_KIND {
         let prompt = commandcode_prompt(messages, params);
         let model = commandcode_model(model_id);
@@ -2014,6 +2452,8 @@ async fn run_stream(
             &ChunkPayload {
                 stream_id: stream_id.to_string(),
                 delta: Some(commandcode_text(&run)),
+                reasoning_delta: None,
+                tool_calls: None,
                 done: None,
                 error: None,
                 latency_ms: None,
@@ -2026,6 +2466,8 @@ async fn run_stream(
             &ChunkPayload {
                 stream_id: stream_id.to_string(),
                 delta: None,
+                reasoning_delta: None,
+                tool_calls: None,
                 done: Some(true),
                 error: None,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -2038,10 +2480,13 @@ async fn run_stream(
     let key = crate::secrets::keyring_get(&provider_key_name(&cfg.id));
     let target = build_chat_target(cfg, key.as_deref(), model_id, messages, params, true)?;
 
-    let mut resp = send_chat(&target).send().await.map_err(|e| {
-        let (raw, layman, detail) = net_error(&e);
-        err_text(&raw, &layman, &detail)
-    })?;
+    let mut resp = tokio::time::timeout(Duration::from_secs(60), send_chat(&target).send())
+        .await
+        .map_err(|_| "Request timed out [ETIMEOUT]: provider did not answer within 60 seconds.".to_string())?
+        .map_err(|e| {
+            let (raw, layman, detail) = net_error(&e);
+            err_text(&raw, &layman, &detail)
+        })?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -2055,22 +2500,26 @@ async fn run_stream(
         prompt_tokens: 0,
         completion_tokens: 0,
         finished: false,
+        pending_tools: std::collections::BTreeMap::new(),
+        ready_tools: Vec::new(),
+        anthropic_cur_tool: None,
     };
-    let mut buf = String::new();
+    // Accumulate raw bytes so multi-byte UTF-8 characters split across TCP
+    // packets are never corrupted before a newline boundary arrives.
+    let mut raw_buf: Vec<u8> = Vec::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Stream cancelled [CANCELLED]".to_string());
         }
-        // A stalled stream (no bytes for 120 s) must not pin this task
-        // forever — otherwise even `provider_chat_cancel` cannot interrupt
-        // the pending read. This bounds each read, not total output.
         match tokio::time::timeout(Duration::from_secs(120), resp.chunk()).await {
             Ok(Ok(Some(bytes))) => {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line: String = buf[..pos].trim_end_matches('\r').to_string();
-                    buf.drain(..=pos);
+                raw_buf.extend_from_slice(&bytes);
+                while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
                     if cancel.load(Ordering::Relaxed) {
                         return Err("Stream cancelled [CANCELLED]".to_string());
                     }
@@ -2091,19 +2540,24 @@ async fn run_stream(
                         break;
                     }
                     match handle_payload(&mut state, data) {
-                        Ok(Some(delta)) => emit_chunk(
-                            &app,
-                            &ChunkPayload {
-                                stream_id: stream_id.to_string(),
-                                delta: Some(delta),
-                                done: None,
-                                error: None,
-                                latency_ms: None,
-                                prompt_tokens: None,
-                                completion_tokens: None,
-                            },
-                        ),
-                        Ok(None) => {}
+                        Ok(d) => {
+                            if d.text.is_some() || d.reasoning.is_some() {
+                                emit_chunk(
+                                    &app,
+                                    &ChunkPayload {
+                                        stream_id: stream_id.to_string(),
+                                        delta: d.text,
+                                        reasoning_delta: d.reasoning,
+                                        tool_calls: None,
+                                        done: None,
+                                        error: None,
+                                        latency_ms: None,
+                                        prompt_tokens: None,
+                                        completion_tokens: None,
+                                    },
+                                );
+                            }
+                        }
                         Err(e) => return Err(e),
                     }
                     if state.finished {
@@ -2127,6 +2581,7 @@ async fn run_stream(
         }
     }
 
+    let tool_calls = state.take_tool_calls();
     record_tokens(state.prompt_tokens, state.completion_tokens);
     crate::cost::record(
         &app,
@@ -2140,6 +2595,8 @@ async fn run_stream(
         &ChunkPayload {
             stream_id: stream_id.to_string(),
             delta: None,
+            reasoning_delta: None,
+            tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
             done: Some(true),
             error: None,
             latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -2179,6 +2636,8 @@ pub fn provider_chat_stream(
                 &ChunkPayload {
                     stream_id: stream_id.clone(),
                     delta: None,
+                    reasoning_delta: None,
+                    tool_calls: None,
                     done: None,
                     error: Some(e),
                     latency_ms: None,
@@ -2201,6 +2660,8 @@ pub fn provider_chat_stream(
                 &ChunkPayload {
                     stream_id: stream_id.clone(),
                     delta: None,
+                    reasoning_delta: None,
+                    tool_calls: None,
                     done: None,
                     error: Some(e),
                     latency_ms: None,

@@ -22,9 +22,12 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
   const [templates, setTemplates] = useState<TemplateMeta[]>([]);
   const [destRoot, setDestRoot] = useState('');
   const [appName, setAppName] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
+    setLoading(true);
     void invoke<TemplateMeta[]>('template_list')
       .then((t) => {
         setTemplates(t ?? []);
@@ -33,7 +36,8 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
       .catch((e: unknown) => {
         setLoadError(fmtErr(e));
         onToast(`Template load failed: ${fmtErr(e)}`);
-      });
+      })
+      .finally(() => setLoading(false));
   }, [onToast]);
 
   const instantiate = useCallback(
@@ -42,6 +46,7 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
         onToast('Choose a destination root and an app name first.');
         return;
       }
+      setBusyId(id);
       try {
         const path = await invoke<string>('template_instantiate', {
           template_id: id,
@@ -51,6 +56,8 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
         onToast(`Template created at ${path}`);
       } catch (e) {
         onToast(`Create failed: ${fmtErr(e)}`);
+      } finally {
+        setBusyId(null);
       }
     },
     [destRoot, appName, onToast],
@@ -98,14 +105,15 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
             <span className="gf-muted" style={{ fontSize: 12 }}>
               {t.file_count} files
             </span>
-            <button className="gf-btn primary" onClick={() => void instantiate(t.id)}>
-              Create project
+            <button className="gf-btn primary" disabled={busyId !== null} onClick={() => void instantiate(t.id)}>
+              {busyId === t.id ? 'Creating…' : 'Create project'}
             </button>
           </div>
         ))}
       </div>
-      {templates.length === 0 && !loadError && (
-        <p className="gf-muted">Loading templates…</p>
+      {loading && <p className="gf-muted">Loading templates…</p>}
+      {!loading && templates.length === 0 && !loadError && (
+        <p className="gf-muted">No project templates available.</p>
       )}
       {loadError && (
         <p className="gf-muted">Could not load templates: {loadError}</p>

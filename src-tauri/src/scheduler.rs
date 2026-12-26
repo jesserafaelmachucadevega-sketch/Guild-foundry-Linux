@@ -85,15 +85,16 @@ pub fn revoke_grant(session_id: &str) {
 /// exists and the user enabled auto-approve for it.
 #[tauri::command(rename_all = "snake_case")]
 pub fn scheduler_grant_session(app: AppHandle, session_id: String, task_id: String) -> Result<(), String> {
+    // Allow manual "Run now" on a paused task too (only require auto_approve=1).
     let auto: Option<i64> = open(&app)?
         .query_row(
-            "SELECT auto_approve FROM scheduled_tasks WHERE id=? AND enabled=1",
+            "SELECT auto_approve FROM scheduled_tasks WHERE id=?",
             params![task_id],
             |r| r.get(0),
         )
         .ok();
     if auto != Some(1) {
-        return Err("task not found, disabled, or auto-approve not enabled".to_string());
+        return Err("task not found or auto-approve not enabled".to_string());
     }
     grants()
         .lock()
@@ -342,10 +343,13 @@ fn advance_after_fire(app: &AppHandle, task: &ScheduledTask) -> Result<(), Strin
 }
 
 /// Background ticker: every 60s, emit due events for enabled tasks.
+/// Delays the first tick by 15s so the webview has mounted `SchedulerRunner`
+/// before any startup-due task fires (prevents silently dropping Tick-0 runs).
 pub fn start_ticker(app: AppHandle) {
     let guard: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     tauri::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        let start = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut tick = tokio::time::interval_at(start, std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
             let _lock = guard.lock().unwrap();

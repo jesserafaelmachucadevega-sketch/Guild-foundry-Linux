@@ -123,8 +123,15 @@ export function CodeEditor({
         ? err.message
         : String(err);
 
+  const detachDiff = () => {
+    const prev = diffEditorRef.current?.getModel()?.original;
+    diffEditorRef.current?.setModel(null);
+    if (prev && (prev as unknown as { __gfTransient?: boolean }).__gfTransient) prev.dispose();
+  };
+
   // A different project root must never reuse buffers from the old project.
   useEffect(() => {
+    detachDiff();
     const ed = editorRef.current;
     if (ed) ed.setModel(null);
     modelsRef.current.forEach((m) => m.dispose());
@@ -163,6 +170,9 @@ export function CodeEditor({
     });
     editorRef.current = ed;
     return () => {
+      detachDiff();
+      diffEditorRef.current?.dispose();
+      diffEditorRef.current = null;
       modelsRef.current.forEach((m) => m.dispose());
       modelsRef.current.clear();
       ed.dispose();
@@ -193,6 +203,12 @@ export function CodeEditor({
             monaco.Uri.parse(`inmemory://project/${openRequest.rel}`),
           );
           modelsRef.current.set(openRequest.rel, model);
+        } else {
+          const prevSaved = savedRef.current.get(openRequest.rel);
+          const isDirty = prevSaved !== undefined && model.getValue() !== prevSaved;
+          if (!isDirty && model.getValue() !== content) {
+            model.setValue(content);
+          }
         }
         savedRef.current.set(openRequest.rel, content);
         setTabs((ts) =>
@@ -255,14 +271,19 @@ export function CodeEditor({
 
   const closeTab = (rel: string) => {
     const tab = tabs.find((t) => t.rel === rel);
-    if (tab?.dirty && !window.confirm(`Close "${rel}" without saving?`)) return;    modelsRef.current.get(rel)?.dispose();
+    if (tab?.dirty && !window.confirm(`Close "${rel}" without saving?`)) return;
+    detachDiff();
+    const rest = tabs.filter((t) => t.rel !== rel);
+    const nextActive = active === rel ? (rest.length ? rest[rest.length - 1].rel : null) : active;
+    if (active === rel) {
+      const ed = editorRef.current;
+      if (ed) ed.setModel(nextActive ? (modelsRef.current.get(nextActive) ?? null) : null);
+    }
+    modelsRef.current.get(rel)?.dispose();
     modelsRef.current.delete(rel);
     savedRef.current.delete(rel);
-    setTabs((ts) => {
-      const rest = ts.filter((t) => t.rel !== rel);
-      if (active === rel) setActive(rest.length ? rest[rest.length - 1].rel : null);
-      return rest;
-    });
+    setTabs(rest);
+    if (active === rel) setActive(nextActive);
     setDiffMode(false);
   };
 

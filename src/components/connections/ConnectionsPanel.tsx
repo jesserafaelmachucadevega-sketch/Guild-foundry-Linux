@@ -8,7 +8,7 @@
 // to the OS keychain only — the agent sees tool names, never tokens.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { invoke, copyToClipboard } from '../../lib/api';
+import { invoke, copyToClipboard, isDesktop } from '../../lib/api';
 import type { McpServerView } from '../mcp/types';
 import { ApiIntegrationCards, StatusBadge, type BadgeState, type IntegrationStatus } from './ApiIntegrationCards';
 import { AccountCards } from './AccountCards';
@@ -195,9 +195,10 @@ const TEMPLATES: ConnectorTemplate[] = [
     urlHint: '',
     urlPlaceholder: 'Paste your Google Photos MCP server URL',
     oauth: { ...GOOGLE_OAUTH, scopes: [
-      { value: 'https://www.googleapis.com/auth/photoslibrary.readonly', label: 'View library', recommended: true },
+      { value: 'https://www.googleapis.com/auth/photospicker.mediaitems.readonly', label: 'Selected photos (Photos Picker API)', recommended: true },
       { value: 'https://www.googleapis.com/auth/photoslibrary.appendonly', label: 'Add photos' },
     ] },
+    note: 'Google retired photoslibrary.readonly in 2025; use a server supporting the Google Photos Picker API.',
   },
   {
     id: 'docs',
@@ -453,10 +454,12 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-type PermLevel = 'always_allow' | 'ask_every_time' | 'deny';
+type PermLevel = 'always_allow' | 'allow_project' | 'allow_session' | 'ask_every_time' | 'deny';
 
 const PERM_OPTIONS: { id: PermLevel; label: string }[] = [
   { id: 'ask_every_time', label: 'Ask every time' },
+  { id: 'allow_session', label: 'Allow for session' },
+  { id: 'allow_project', label: 'Allow for project' },
   { id: 'always_allow', label: 'Always allow' },
   { id: 'deny', label: 'Deny' },
 ];
@@ -476,7 +479,7 @@ function PermSelect({
     void invoke<string>('perm_get', { domain })
       .then((l) => {
         if (!live) return;
-        if (l === 'always_allow' || l === 'ask_every_time' || l === 'deny') setLevel(l);
+        if (PERM_OPTIONS.some((o) => o.id === l)) setLevel(l as PermLevel);
         setLoaded(true);
       })
       .catch(() => setLoaded(true));
@@ -493,9 +496,13 @@ function PermSelect({
       onToast(
         next === 'always_allow'
           ? 'Always allowed — the agent will not ask first'
-          : next === 'deny'
-            ? 'Denied — the agent cannot use this at all'
-            : 'The agent will ask for approval each time',
+          : next === 'allow_project'
+            ? 'Allowed for the active project'
+            : next === 'allow_session'
+              ? 'Allowed for this session'
+              : next === 'deny'
+                ? 'Denied — the agent cannot use this at all'
+                : 'The agent will ask for approval each time',
       );
     } catch (e) {
       setLevel(prev);
@@ -584,7 +591,7 @@ function ImageGenCard({ onToast }: { onToast: (msg: string) => void }): React.Re
       .catch(() => {});
     void invoke<string | null>('settings_get', { key: 'media.tts_voice' })
       .then((v) => {
-        if (live && v && TTS_VOICES.some((m) => m.id === v)) setVoice(v);
+        if (live && v && [...TTS_VOICES, ...TTS_VOICES_ES].some((m) => m.id === v)) setVoice(v);
       })
       .catch(() => {});
     void invoke<string | null>('settings_get', { key: 'media.tts_language' })
@@ -867,8 +874,18 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
   }, [onToast]);
 
   useEffect(() => {
+    if (!isDesktop()) return;
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!connecting) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) setConnecting(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [connecting, busy]);
 
   const openConnect = (t: ConnectorTemplate) => {
     setConnecting(t);
@@ -953,15 +970,14 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
   };
 
   const disconnect = async (s: McpServerView) => {
-    const label = s.oauth_connected ? 'Disconnect (revoke access)' : 'Remove server';
+    const label = s.oauth_connected ? 'Disconnect and remove' : 'Remove server';
     if (!window.confirm(`${label} "${s.name}"?`)) return;
     try {
       if (s.oauth_connected) {
-        await invoke('mcp_oauth_revoke', { server_id: s.id });
-      } else {
-        await invoke('mcp_server_remove', { server_id: s.id });
+        await invoke('mcp_oauth_revoke', { server_id: s.id }).catch(() => {});
       }
-      onToast('Done');
+      await invoke('mcp_server_remove', { server_id: s.id });
+      onToast(`${s.name} disconnected`);
       await refresh();
     } catch (e) {
       onToast(errText(e));
@@ -976,6 +992,19 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
       onToast(errText(e));
     }
   };
+
+  if (!isDesktop()) {
+    return (
+      <div className="gf-workspace">
+        <div className="gf-pane conn-pane">
+          <div className="gf-pwa-notice">
+            Connections store credentials in your OS keychain and run local MCP/OAuth servers.{' '}
+            <strong>Desktop Capability Required.</strong>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="gf-workspace">
@@ -1174,8 +1203,8 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
                 <button className="gf-btn" onClick={() => setConnecting(null)} disabled={busy}>
                   Cancel
                 </button>
-                <button className="gf-btn gf-btn-primary" onClick={() => void doConnect()} disabled={busy}>
-                  {busy ? 'Working…' : connecting.auth === 'oauth' ? 'Add & sign in' : 'Connect'}
+                <button className="gf-btn primary" onClick={() => void doConnect()} disabled={busy || Boolean(oauth)}>
+                  {busy ? 'Working…' : oauth ? 'Sign-in started' : connecting.auth === 'oauth' ? 'Add & sign in' : 'Connect'}
                 </button>
               </div>
 
@@ -1206,7 +1235,7 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
                       placeholder="Paste code here"
                     />
                   </label>
-                  <button className="gf-btn gf-btn-primary" onClick={() => void completeOAuth()}>
+                  <button className="gf-btn primary" onClick={() => void completeOAuth()}>
                     Finish sign-in
                   </button>
                 </div>

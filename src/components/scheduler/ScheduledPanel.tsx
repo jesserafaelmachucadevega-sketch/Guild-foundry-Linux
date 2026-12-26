@@ -2,7 +2,7 @@
 // Phase 14 — Scheduled tasks UI: list, create, edit, enable/disable, run now.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { invoke } from '../../lib/api';
+import { invoke, isDesktop } from '../../lib/api';
 
 export interface ScheduledTask {
   id: string;
@@ -72,6 +72,7 @@ export function ScheduledPanel({ onToast }: { onToast: (t: string) => void }): R
   }, [onToast]);
 
   useEffect(() => {
+    if (!isDesktop()) return;
     void refresh();
     void invoke<Provider[]>('provider_list')
       .then((ps) => setProviders(ps.map((p) => ({ id: p.id, name: p.name }))))
@@ -147,6 +148,7 @@ export function ScheduledPanel({ onToast }: { onToast: (t: string) => void }): R
     if (!window.confirm(`Delete scheduled task "${t.name}"?`)) return;
     try {
       await invoke('scheduler_delete', { id: t.id });
+      if (editing === t.id) setEditing(null);
       await refresh();
     } catch (e) {
       onToast(errText(e));
@@ -162,6 +164,18 @@ export function ScheduledPanel({ onToast }: { onToast: (t: string) => void }): R
     }
   };
 
+  if (!isDesktop()) {
+    return (
+      <div className="gf-panel">
+        <div className="gf-pwa-notice">
+          Scheduled tasks run locally in the desktop daemon. <strong>Desktop Capability Required.</strong>
+        </div>
+      </div>
+    );
+  }
+
+  const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
+
   return (
     <div className="gf-panel">
       <div className="gf-panel-head">
@@ -172,9 +186,14 @@ export function ScheduledPanel({ onToast }: { onToast: (t: string) => void }): R
             arrive as desktop notifications.
           </p>
         </div>
-        <button className="gf-btn primary" onClick={openNew}>
-          New task
-        </button>
+        <div className="gf-row" style={{ gap: 6 }}>
+          <button className="gf-btn" onClick={() => void refresh()}>
+            Refresh
+          </button>
+          <button className="gf-btn primary" onClick={openNew}>
+            New task
+          </button>
+        </div>
       </div>
 
       {tasks.length === 0 && !editing && (
@@ -194,7 +213,7 @@ export function ScheduledPanel({ onToast }: { onToast: (t: string) => void }): R
               </span>
             </div>
             <p className="conn-tagline">
-              {scheduleLabel(t)} · {t.provider_id}/{t.model_id}
+              {scheduleLabel(t)} · {providerName(t.provider_id)}/{t.model_id}
               {t.auto_approve ? ' · auto-approve' : ''}
             </p>
             {t.last_summary && (

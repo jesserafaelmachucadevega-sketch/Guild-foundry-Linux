@@ -51,15 +51,45 @@ function pairsToMap(s: string): Record<string, string> {
   return out;
 }
 
-const STDIO_PRESETS = [
-  { name: 'Filesystem (official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/home'] },
-  { name: 'Memory (official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] },
-  { name: 'Sequential thinking (official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking'] },
-  { name: 'Everything demo (official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-everything'] },
-  { name: 'Postgres (official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-postgres', 'postgresql://user:pass@localhost:5432/db'] },
+interface RegistryServerCard {
+  name: string;
+  description: string;
+  version: string;
+  transport: string;
+  url: string;
+  command: string;
+  args: string[];
+  repository: string;
+}
+
+const REMOTE_PRESETS: Array<{ name: string; url: string; auth: McpAuthType }> = [
+  { name: 'GitHub (Official)', url: 'https://api.githubcopilot.com/mcp/', auth: 'bearer' },
+  { name: 'Context7 Docs (Official)', url: 'https://mcp.context7.com/mcp', auth: 'none' },
+  { name: 'Linear (Official)', url: 'https://mcp.linear.app/mcp', auth: 'oauth' },
+  { name: 'Notion (Official)', url: 'https://mcp.notion.com/mcp', auth: 'oauth' },
+  { name: 'Stripe (Official)', url: 'https://mcp.stripe.com', auth: 'oauth' },
+  { name: 'Sentry (Official)', url: 'https://mcp.sentry.dev/mcp', auth: 'oauth' },
+  { name: 'Cloudflare (Official)', url: 'https://mcp.cloudflare.com/mcp', auth: 'oauth' },
+  { name: 'Supabase (Official)', url: 'https://mcp.supabase.com/mcp', auth: 'oauth' },
 ];
 
-const EMPTY_FORM: McpServerInput & { bearer_token: string } = {
+const STDIO_PRESETS = [
+  { name: 'Playwright Browser (Official)', command: 'npx', args: ['-y', '@playwright/mcp@latest'] },
+  { name: 'Memory (Official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] },
+  { name: 'Sequential Thinking (Official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking'] },
+  { name: 'Filesystem (pick folder!)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/path/to/your/project'] },
+];
+
+type FormDraft = McpServerInput & {
+  bearer_token: string;
+  argsText: string;
+  envText: string;
+  headersText: string;
+  allowedText: string;
+  deniedText: string;
+};
+
+const EMPTY_FORM: FormDraft = {
   name: '',
   transport: 'streamable_http',
   url: '',
@@ -77,9 +107,14 @@ const EMPTY_FORM: McpServerInput & { bearer_token: string } = {
   args: [],
   env: {},
   headers: {},
+  argsText: '',
+  envText: '',
+  headersText: '',
+  allowedText: '',
+  deniedText: '',
 };
 
-function viewToForm(v: McpServerView): McpServerInput & { bearer_token: string } {
+function viewToForm(v: McpServerView): FormDraft {
   return {
     ...EMPTY_FORM,
     name: v.name,
@@ -93,16 +128,25 @@ function viewToForm(v: McpServerView): McpServerInput & { bearer_token: string }
     args: v.args ?? [],
     env: v.env ?? {},
     headers: v.headers ?? {},
+    argsText: (v.args ?? []).join('\n'),
+    envText: Object.entries(v.env ?? {}).map(([k, val]) => `${k}=${val}`).join('\n'),
+    headersText: Object.entries(v.headers ?? {}).map(([k, val]) => `${k}=${val}`).join('\n'),
+    allowedText: (v.allowed_tools ?? []).join(', '),
+    deniedText: (v.denied_tools ?? []).join(', '),
   };
 }
 
 export function McpPanel({ onToast }: Props): React.ReactElement {
-  const [tab, setTab] = useState<'servers' | 'permissions'>('servers');
+  const [tab, setTab] = useState<'servers' | 'registry' | 'permissions'>('servers');
+  const [registryQuery, setRegistryQuery] = useState('');
+  const [registryItems, setRegistryItems] = useState<RegistryServerCard[]>([]);
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [registryError, setRegistryError] = useState('');
   const [servers, setServers] = useState<McpServerView[]>([]);
   const [loading, setLoading] = useState(true);
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [form, setForm] = useState<FormDraft>(EMPTY_FORM);
   const [testResults, setTestResults] = useState<Record<string, McpTestResult>>({});
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -134,6 +178,56 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    if (!formOpen && !oauth) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (oauth) setOauth(null);
+        else setFormOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [formOpen, oauth]);
+
+  const searchRegistry = useCallback(
+    async (q?: string): Promise<void> => {
+      setRegistryLoading(true);
+      setRegistryError('');
+      try {
+        const res = await invoke<RegistryServerCard[]>('mcp_registry_search', {
+          query: (q ?? registryQuery).trim() || null,
+          limit: 30,
+        });
+        setRegistryItems(res ?? []);
+      } catch (e) {
+        setRegistryError(errText(e));
+      } finally {
+        setRegistryLoading(false);
+      }
+    },
+    [registryQuery],
+  );
+
+  const disconnectServer = async (v: McpServerView): Promise<void> => {
+    try {
+      await invoke('mcp_disconnect', { server_id: v.id });
+      onToast(`Disconnected ${v.name}`);
+    } catch (e) {
+      onToast(errText(e));
+    }
+  };
+
+  const refreshTools = async (v: McpServerView): Promise<void> => {
+    try {
+      const list = await invoke<McpToolInfo[]>('mcp_list_tools', { server_id: v.id });
+      setTools((t) => ({ ...t, [v.id]: list ?? [] }));
+      onToast(`Refreshed ${list?.length ?? 0} tool(s) from ${v.name}`);
+    } catch (e) {
+      onToast(errText(e));
+    }
+  };
+
   if (!isDesktop()) {
     return (
       <div className="mcp-panel">
@@ -158,6 +252,10 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
   };
 
   const saveServer = async (): Promise<void> => {
+    const parsedArgs = form.argsText
+      .split('\n')
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0);
     const input: McpServerInput = {
       name: form.name.trim(),
       transport: form.transport,
@@ -169,11 +267,11 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
       oauth_scopes: form.oauth_scopes || '',
       oauth_redirect_uri: form.oauth_redirect_uri || '',
       command: form.command || '',
-      args: form.args ?? [],
-      env: form.env ?? {},
-      headers: form.headers ?? {},
-      allowed_tools: form.allowed_tools ?? [],
-      denied_tools: form.denied_tools ?? [],
+      args: parsedArgs,
+      env: pairsToMap(form.envText),
+      headers: pairsToMap(form.headersText),
+      allowed_tools: csvToList(form.allowedText),
+      denied_tools: csvToList(form.deniedText),
       bearer_present: (form.bearer_token?.length ?? 0) > 0 || form.bearer_present === true,
     };
     try {
@@ -359,6 +457,16 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
         </button>
         <button
           type="button"
+          className={tab === 'registry' ? 'mcp-tab active' : 'mcp-tab'}
+          onClick={() => {
+            setTab('registry');
+            if (registryItems.length === 0 && !registryLoading) void searchRegistry();
+          }}
+        >
+          Official Registry
+        </button>
+        <button
+          type="button"
           className={tab === 'permissions' ? 'mcp-tab active' : 'mcp-tab'}
           onClick={() => setTab('permissions')}
         >
@@ -368,6 +476,76 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
 
       {tab === 'permissions' ? (
         <PermissionCenter onToast={onToast} />
+      ) : tab === 'registry' ? (
+        <div>
+          <div className="mcp-header-row">
+            <h2 className="mcp-title">Official MCP Registry</h2>
+            <div className="gf-row" style={{ gap: 6 }}>
+              <input
+                className="gf-input"
+                placeholder="Search registry.modelcontextprotocol.io…"
+                value={registryQuery}
+                onChange={(e) => setRegistryQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void searchRegistry();
+                }}
+              />
+              <button
+                type="button"
+                className="gf-btn primary"
+                disabled={registryLoading}
+                onClick={() => void searchRegistry()}
+              >
+                {registryLoading ? 'Searching…' : 'Search'}
+              </button>
+            </div>
+          </div>
+          <p className="mcp-muted mcp-small">
+            Live catalog from <code>registry.modelcontextprotocol.io</code>. Click <strong>Configure &amp; Add</strong> to pre-fill the server form and review permissions before connecting.
+          </p>
+          {registryError && <p className="mcp-err-text">{registryError}</p>}
+          {!registryLoading && registryItems.length === 0 && !registryError && (
+            <p className="mcp-muted">No matching MCP servers found.</p>
+          )}
+          {registryItems.map((item) => (
+            <div key={`${item.name}-${item.version}`} className="mcp-server-card">
+              <div className="mcp-server-head">
+                <div>
+                  <span className="mcp-server-name">{item.name}</span>{' '}
+                  {item.version && <span className="mcp-badge">v{item.version}</span>}{' '}
+                  <span className="mcp-badge">{item.transport === 'stdio' ? 'stdio' : 'Streamable HTTP'}</span>
+                </div>
+                <button
+                  type="button"
+                  className="gf-btn primary"
+                  onClick={() => {
+                    setEditingId(null);
+                    setForm({
+                      ...EMPTY_FORM,
+                      name: item.name,
+                      transport: (item.transport === 'sse' ? 'sse' : item.transport === 'stdio' ? 'stdio' : 'streamable_http') as McpTransport,
+                      url: item.url,
+                      command: item.command,
+                      args: item.args,
+                      argsText: item.args.join('\n'),
+                      auth_type: item.transport === 'stdio' ? 'none' : 'oauth',
+                    });
+                    setTab('servers');
+                    setFormOpen(true);
+                  }}
+                >
+                  Configure &amp; Add
+                </button>
+              </div>
+              {item.description && <p className="mcp-muted mcp-small">{item.description}</p>}
+              <div className="mcp-muted mcp-small mcp-mono">
+                {item.transport === 'stdio'
+                  ? [item.command, ...item.args].join(' ')
+                  : item.url}
+              </div>
+            </div>
+          ))}
+        </div>
       ) : (
         <>
           <div className="mcp-header-row">
@@ -436,6 +614,14 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                   <button
                     type="button"
                     className="gf-btn"
+                    onClick={() => void disconnectServer(v)}
+                    title="Stop any warm stdio subprocess and reset session"
+                  >
+                    Disconnect
+                  </button>
+                  <button
+                    type="button"
+                    className="gf-btn"
                     disabled={testing[v.id] === true}
                     onClick={() => void testServer(v.id)}
                   >
@@ -444,6 +630,11 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                   <button type="button" className="gf-btn" onClick={() => void toggleTools(v)}>
                     {expanded[v.id] ? 'Hide tools' : `Tools${v.tool_count > 0 ? ` (${v.tool_count})` : ''}`}
                   </button>
+                  {expanded[v.id] && (
+                    <button type="button" className="gf-btn" onClick={() => void refreshTools(v)}>
+                      Refresh tools
+                    </button>
+                  )}
                   {v.auth_type === 'oauth' &&
                     (v.oauth_connected ? (
                       <button type="button" className="gf-btn" onClick={() => void revokeOAuth(v)}>
@@ -536,29 +727,55 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
               <div className="mcp-modal" onClick={(e) => e.stopPropagation()}>
                 <h3 className="mcp-subtitle">{editingId ? 'Edit server' : 'Add server'}</h3>
                 {!editingId && (
-                  <div className="mcp-field">
-                    <span>Quick add — local (stdio) servers, run by this machine</span>
-                    <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      {STDIO_PRESETS.map((p) => (
-                        <button
-                          key={p.name}
-                          type="button"
-                          className="gf-btn"
-                          onClick={() =>
-                            setForm({
-                              ...EMPTY_FORM,
-                              name: p.name,
-                              transport: 'stdio',
-                              command: p.command,
-                              args: p.args,
-                            })
-                          }
-                        >
-                          {p.name}
-                        </button>
-                      ))}
+                  <>
+                    <div className="mcp-field">
+                      <span>Quick add — official remote (Streamable HTTP) servers</span>
+                      <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {REMOTE_PRESETS.map((p) => (
+                          <button
+                            key={p.name}
+                            type="button"
+                            className="gf-btn"
+                            onClick={() =>
+                              setForm({
+                                ...EMPTY_FORM,
+                                name: p.name,
+                                transport: 'streamable_http',
+                                url: p.url,
+                                auth_type: p.auth,
+                              })
+                            }
+                          >
+                            {p.name}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                    <div className="mcp-field">
+                      <span>Quick add — local (stdio) servers</span>
+                      <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {STDIO_PRESETS.map((p) => (
+                          <button
+                            key={p.name}
+                            type="button"
+                            className="gf-btn"
+                            onClick={() =>
+                              setForm({
+                                ...EMPTY_FORM,
+                                name: p.name,
+                                transport: 'stdio',
+                                command: p.command,
+                                args: p.args,
+                                argsText: p.args.join('\n'),
+                              })
+                            }
+                          >
+                            {p.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
                 )}
                 <label className="mcp-field">
                   <span>Name</span>
@@ -592,16 +809,8 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       <textarea
                         className="gf-textarea mcp-mono mcp-small"
                         rows={4}
-                        value={(form.args ?? []).join('\n')}
-                        onChange={(e) =>
-                          set(
-                            'args',
-                            e.target.value
-                              .split('\n')
-                              .map((x) => x.trim())
-                              .filter((x) => x.length > 0),
-                          )
-                        }
+                        value={form.argsText}
+                        onChange={(e) => set('argsText', e.target.value)}
                       />
                     </label>
                     <label className="mcp-field">
@@ -609,8 +818,8 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       <textarea
                         className="gf-textarea mcp-mono mcp-small"
                         rows={3}
-                        value={Object.entries(form.env ?? {}).map(([k, v]) => `${k}=${v}`).join('\n')}
-                        onChange={(e) => set('env', pairsToMap(e.target.value))}
+                        value={form.envText}
+                        onChange={(e) => set('envText', e.target.value)}
                       />
                     </label>
                   </>
@@ -630,8 +839,8 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       <textarea
                         className="gf-textarea mcp-mono mcp-small"
                         rows={3}
-                        value={Object.entries(form.headers ?? {}).map(([k, v]) => `${k}=${v}`).join('\n')}
-                        onChange={(e) => set('headers', pairsToMap(e.target.value))}
+                        value={form.headersText}
+                        onChange={(e) => set('headersText', e.target.value)}
                       />
                     </label>
                   </>
@@ -693,16 +902,16 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                   <span>Allowed tools (comma separated; empty = all)</span>
                   <input
                     className="gf-input mcp-mono"
-                    value={(form.allowed_tools ?? []).join(', ')}
-                    onChange={(e) => set('allowed_tools', csvToList(e.target.value))}
+                    value={form.allowedText}
+                    onChange={(e) => set('allowedText', e.target.value)}
                   />
                 </label>
                 <label className="mcp-field">
                   <span>Denied tools (comma separated)</span>
                   <input
                     className="gf-input mcp-mono"
-                    value={(form.denied_tools ?? []).join(', ')}
-                    onChange={(e) => set('denied_tools', csvToList(e.target.value))}
+                    value={form.deniedText}
+                    onChange={(e) => set('deniedText', e.target.value)}
                   />
                 </label>
                 <div className="mcp-btn-row">

@@ -6,6 +6,7 @@ import { invoke } from './api';
 export type ProviderKind =
   | 'openai'
   | 'openai-compatible'
+  | 'azure-openai'
   | 'anthropic'
   | 'google'
   | 'openrouter'

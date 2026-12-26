@@ -239,6 +239,26 @@ export function LocalModels({ onToast }: { onToast: (t: string) => void }): Reac
                 {busy === f.path ? 'Loading…' : 'Load'}
               </button>
             )}
+            <button
+              className="gf-btn gf-btn-sm danger"
+              disabled={busy === f.path}
+              title="Delete this .gguf file from disk"
+              onClick={async () => {
+                if (!window.confirm(`Permanently delete ${f.name} (${fmtGB(f.size)}) from disk?`)) return;
+                setBusy(f.path);
+                try {
+                  await invoke('model_download_delete', { path_or_file: f.path });
+                  onToast(`Deleted ${f.name}`);
+                  await refresh();
+                } catch (e) {
+                  onToast(e instanceof Error ? e.message : String(e));
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              Delete
+            </button>
           </div>
         );
       })}

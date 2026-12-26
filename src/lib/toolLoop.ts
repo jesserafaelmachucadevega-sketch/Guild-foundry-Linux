@@ -12,7 +12,7 @@
 // their status via onEvent; the host resumes the loop after the user acts.
 
 import { invoke } from './api';
-import { streamChat, type ChatMsg, type ChatParams } from './chat';
+import { streamChat, type ChatMsg, type ChatParams, type ImageAttachment, type StreamToolCall, type ToolSpec } from './chat';
 import { detectAdapter, validateCall, fencedAdapter } from './toolAdapters';
 
 export interface ToolCall {
@@ -60,7 +60,8 @@ export type ToolLoopStatus =
 export type ToolLoopEvent =
   | { type: 'handshake'; manifest: CapabilityManifest }
   | { type: 'assistant_delta'; delta: string }
-  | { type: 'assistant_done'; turn: number; text: string }
+  | { type: 'assistant_reasoning_delta'; delta: string }
+  | { type: 'assistant_done'; turn: number; text: string; reasoning?: string }
   | { type: 'tool_call'; callId: string; call: ToolCall }
   | { type: 'tool_result'; callId: string; result: ToolExecResult }
   | {
@@ -87,6 +88,10 @@ export interface ToolLoopOptions {
   params?: ChatParams;
   /** First user message. Defaults to a generic task-start prompt. */
   userMessage?: string;
+  /** Multimodal images attached to the current user message. */
+  userImages?: ImageAttachment[];
+  /** Send native structured tool schemas when supported (falls back to fenced). */
+  useNativeTools?: boolean;
   onEvent: (e: ToolLoopEvent) => void;
 }
 
@@ -118,28 +123,54 @@ function malformedResult(block: string): ToolExecResult {
   };
 }
 
-/** Stream one assistant turn to completion, collecting the full text. */
+interface CollectedTurn {
+  text: string;
+  reasoning: string;
+  nativeToolCalls: StreamToolCall[];
+}
+
+/** Stream one assistant turn to completion, collecting text, reasoning, and native tool calls. */
 function collectTurn(
   opts: ToolLoopOptions,
   messages: ChatMsg[],
+  params: ChatParams | undefined,
   onDelta: (delta: string) => void,
+  onReasoningDelta: (delta: string) => void,
   onCancel: (cancel: () => void) => void,
-): Promise<string> {
+  isCancelled: () => boolean,
+): Promise<CollectedTurn> {
   return new Promise((resolve, reject) => {
     let text = '';
+    let reasoning = '';
     void streamChat(
-      { providerId: opts.providerId, modelId: opts.modelId, messages, params: opts.params },
+      { providerId: opts.providerId, modelId: opts.modelId, messages, params },
       {
         onDelta: (d) => {
           text += d;
           onDelta(d);
         },
-        onDone: () => resolve(text),
+        onReasoningDelta: (r) => {
+          reasoning += r;
+          onReasoningDelta(r);
+        },
+        onDone: (stats) =>
+          resolve({
+            text,
+            reasoning,
+            nativeToolCalls: stats.toolCalls ?? [],
+          }),
         onError: (e) => reject(e),
         onCancelled: () => reject(new Error('cancelled by user')),
       },
     )
-      .then((cancel) => onCancel(cancel))
+      .then((cancel) => {
+        // Fix race: if cancel() ran before streamChat resolved, abort immediately.
+        if (isCancelled()) {
+          cancel();
+        } else {
+          onCancel(cancel);
+        }
+      })
       .catch(reject);
   });
 }
@@ -147,9 +178,9 @@ function collectTurn(
 /**
  * Run the agentic tool loop. Returns a `cancel()` handle.
  *
- * Flow: handshake (capability manifest + anti-fabrication system prompt) ->
- * per turn: stream assistant text -> parse tool calls -> execute each via
- * `tool_execute` -> append `TOOL RESULT` messages -> repeat.
+ * Flow: handshake (capability manifest + anti-fabrication prompt) ->
+ * per turn: stream assistant text/reasoning + native tool calls -> execute each
+ * via `tool_execute` -> append `TOOL RESULT` messages -> repeat.
  */
 export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
   let cancelled = false;
@@ -175,6 +206,31 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
         return;
       }
       opts.onEvent({ type: 'handshake', manifest: handshake.manifest });
+      // Build native tool schemas for providers that accept structured `tools[]`.
+      let nativeTools: ToolSpec[] | undefined;
+      if (opts.useNativeTools !== false) {
+        try {
+          const reg = await invoke<Array<{ name: string; description: string; schema: Record<string, unknown>; ready: boolean }>>('tool_list');
+          const allowed = new Set([
+            ...handshake.manifest.available,
+            ...handshake.manifest.requires_approval,
+          ]);
+          const specs: ToolSpec[] = (reg ?? [])
+            .filter((t) => t.ready && allowed.has(t.name))
+            .map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.schema ?? { type: 'object', properties: {} },
+            }));
+          if (specs.length > 0) nativeTools = specs;
+        } catch {
+          /* fall back to prompt-based tool calling */
+        }
+      }
+      const turnParams: ChatParams | undefined = nativeTools
+        ? { ...(opts.params ?? {}), tools: nativeTools }
+        : opts.params;
+
       // Quota awareness: free-tier models are told their budget so they spend
       // turns wisely. Paid/local models get no notice (None) — no constraint.
       let quotaNotice = '';
@@ -195,20 +251,29 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
       const messages: ChatMsg[] = [
         { role: 'system', content: system },
         ...(opts.history ?? []),
-        { role: 'user', content: opts.userMessage ?? 'Begin executing your assigned task.' },
+        {
+          role: 'user',
+          content: opts.userMessage ?? 'Begin executing your assigned task.',
+          ...(opts.userImages && opts.userImages.length > 0 ? { images: opts.userImages } : {}),
+        },
       ];
 
       // 2. Turn loop.
       let finalText = '';
       for (let turn = 0; turn < opts.maxTurns && !cancelled; turn += 1) {
-        const text = await collectTurn(
+        cancelStream = null;
+        const collected = await collectTurn(
           opts,
           messages,
+          turnParams,
           (delta) => opts.onEvent({ type: 'assistant_delta', delta }),
+          (delta) => opts.onEvent({ type: 'assistant_reasoning_delta', delta }),
           (c) => {
             cancelStream = c;
           },
+          () => cancelled,
         );
+        cancelStream = null;
         if (cancelled) {
           opts.onEvent({
             type: 'loop_end',
@@ -218,21 +283,29 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
           });
           return;
         }
+        const { text, reasoning, nativeToolCalls } = collected;
         finalText = text;
-        opts.onEvent({ type: 'assistant_done', turn, text });
-        messages.push({ role: 'assistant', content: text });
+        opts.onEvent({ type: 'assistant_done', turn, text, reasoning: reasoning || undefined });
+        messages.push({ role: 'assistant', content: text || (nativeToolCalls.length > 0 ? '(calling tools)' : '') });
 
-        // Stage 2 + 3: parse whatever dialect the model emitted, then
-        // validate against the session manifest; invalid calls bounce back
-        // as structured errors so the model self-corrects next turn.
-        const adapter = detectAdapter(text);
-        const calls: Array<ToolCall | { malformed: string }> = adapter
-          .parse(text)
-          .map((parsed) => {
+        // Prefer native structured tool calls when the model returned them;
+        // otherwise fall back to the prompt-based adapter registry.
+        let calls: Array<ToolCall | { malformed: string }> = [];
+        if (nativeToolCalls.length > 0) {
+          calls = nativeToolCalls.map((tc) => {
+            const parsed = { tool: tc.name, args: (tc.arguments ?? {}) as Record<string, unknown> };
             const v = validateCall(parsed, handshake.manifest);
             if (!v.ok) return { malformed: v.error ?? 'invalid tool call' };
             return v.call as ToolCall;
           });
+        } else {
+          const adapter = detectAdapter(text);
+          calls = adapter.parse(text).map((parsed) => {
+            const v = validateCall(parsed, handshake.manifest);
+            if (!v.ok) return { malformed: v.error ?? 'invalid tool call' };
+            return v.call as ToolCall;
+          });
+        }
         if (calls.length === 0) {
           opts.onEvent({ type: 'loop_end', status: 'done', finalText });
           return;
@@ -260,8 +333,6 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
               session_id: opts.sessionId,
             });
           } catch (err) {
-            // Desktop Capability Required (PWA) or IPC failure — reported as a
-            // result so the model sees the failure instead of hanging.
             result = {
               ok: false,
               output: null,
@@ -274,11 +345,19 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
               executed_at: new Date().toISOString(),
             };
           }
+          // Fix race: if user clicked Stop while tool_execute was in flight,
+          // do NOT pop up stale approval/question dialogs.
+          if (cancelled) {
+            opts.onEvent({
+              type: 'loop_end',
+              status: 'cancelled',
+              finalText,
+              detail: 'cancelled by user',
+            });
+            return;
+          }
           opts.onEvent({ type: 'tool_result', callId, result });
 
-          // Gates stop the loop; the host resumes after the user acts
-          // (Phase 5 approval modal / inline prompt), feeding the decision
-          // back in as the next TOOL RESULT.
           if (result.needs_approval) {
             opts.onEvent({
               type: 'loop_end',

@@ -71,6 +71,75 @@ class PanelBoundary extends React.Component<{ children: React.ReactNode }, { err
   }
 }
 
+/** Clamped numeric font-size input that never applies out-of-range intermediate
+ *  digits (e.g. typing "2" on the way to "12") to the live DOM. */
+function ClampedSizeInput({
+  value,
+  min,
+  max,
+  width,
+  placeholder,
+  title,
+  onCommit,
+}: {
+  value?: number;
+  min: number;
+  max: number;
+  width: number;
+  placeholder: string;
+  title?: string;
+  onCommit: (next?: number) => void;
+}): React.ReactElement {
+  const [draft, setDraft] = useState(value !== undefined ? String(value) : '');
+  useEffect(() => {
+    setDraft(value !== undefined ? String(value) : '');
+  }, [value]);
+
+  const commit = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      onCommit(undefined);
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      setDraft(value !== undefined ? String(value) : '');
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, n));
+    setDraft(String(clamped));
+    onCommit(clamped);
+  };
+
+  return (
+    <input
+      className="gf-input"
+      type="number"
+      min={min}
+      max={max}
+      step={0.5}
+      style={{ width }}
+      value={draft}
+      placeholder={placeholder}
+      title={title}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (!raw.trim()) {
+          onCommit(undefined);
+        } else {
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= min && n <= max) onCommit(n);
+        }
+      }}
+      onBlur={() => commit(draft)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') commit(draft);
+      }}
+    />
+  );
+}
+
 /** Three-state toggle: theme default → on → off → theme default. */
 function Tri({
   value,
@@ -326,18 +395,13 @@ function AppearancePanel({ theme, onTheme, bubbleStyle, onBubbleStyle, onNavigat
         </label>
         <label className="gf-label" style={{ margin: 0 }}>
           Base size (px)
-          <input
-            className="gf-input"
-            type="number"
+          <ClampedSizeInput
             min={10}
             max={22}
-            step={0.5}
-            style={{ width: 92 }}
-            value={appearance.baseSize ?? ''}
+            width={92}
+            value={appearance.baseSize}
             placeholder="default"
-            onChange={(e) =>
-              updateAppearance({ ...appearance, baseSize: e.target.value ? Number(e.target.value) : undefined })
-            }
+            onCommit={(n) => updateAppearance({ ...appearance, baseSize: n })}
           />
         </label>
       </div>
@@ -378,17 +442,14 @@ function AppearancePanel({ theme, onTheme, bubbleStyle, onBubbleStyle, onNavigat
                   </option>
                 ))}
               </select>
-              <input
-                className="gf-input"
-                type="number"
+              <ClampedSizeInput
                 min={8}
                 max={34}
-                step={0.5}
-                style={{ width: 78 }}
-                value={v.size ?? ''}
+                width={78}
+                value={v.size}
                 placeholder="size"
-                onChange={(e) => setSection(s.key, { size: e.target.value ? Number(e.target.value) : undefined })}
                 title="Size in px (blank = theme size)"
+                onCommit={(n) => setSection(s.key, { size: n })}
               />
               <Tri value={v.bold} onChange={(b) => setSection(s.key, { bold: b })} labels={['weight: default', 'bold', 'regular']} />
               <Tri value={v.italic} onChange={(b) => setSection(s.key, { italic: b })} labels={['style: default', 'italic', 'upright']} />

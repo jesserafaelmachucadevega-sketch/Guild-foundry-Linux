@@ -3,12 +3,7 @@
 export type ViewMode = 'desktop' | 'compact' | 'pwa';
 export type Workspace = 'builder' | 'conference';
 
-export type ProviderKind =
-  | 'openai'
-  | 'openai-compatible'
-  | 'anthropic'
-  | 'google'
-  | 'ollama';
+export type { ProviderKind, ModelInfo } from './providers';
 
 export type ConnectionStatus =
   | { state: 'idle' }
@@ -16,13 +11,12 @@ export type ConnectionStatus =
   | { state: 'connected'; latencyMs: number }
   | { state: 'error'; code: number | string; detail: string };
 
-// `ModelInfo` is defined once, next to the commands that produce it.
-export type { ModelInfo } from './providers';
-
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system' | 'winner';
   content: string;
+  /** Optional streamed reasoning / thinking trace shown in a collapsible accordion. */
+  reasoning?: string;
   modelId?: string;
   modelName?: string;
   createdAt: number;

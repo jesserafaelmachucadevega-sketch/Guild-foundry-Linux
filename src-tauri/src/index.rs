@@ -402,28 +402,36 @@ struct IndexChangeEvent {
 /// Start watching a project root. Emits `index://changed` {path, kind}
 /// whenever a file is created/modified/removed by an EXTERNAL process.
 /// Debounced: at most one event per path per 500ms.
+fn canonical_watch_key(project_root: &str) -> Result<String, String> {
+    let p = std::fs::canonicalize(project_root)
+        .map_err(|e| format!("cannot resolve watch path '{}': {}", project_root, e))?;
+    let s = p.to_string_lossy().to_string();
+    if matches!(s.as_str(), "/" | "/etc" | "/usr" | "/var" | "/proc" | "/sys" | "/dev" | "/boot") {
+        return Err(format!("refusing to watch system directory '{}'", s));
+    }
+    Ok(s)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn index_watch_start(
     app: tauri::AppHandle,
     project_root: String,
 ) -> Result<(), String> {
-    if watchers().lock().map_err(|e| e.to_string())?.contains_key(&project_root) {
+    let key = canonical_watch_key(&project_root)?;
+    if watchers().lock().map_err(|e| e.to_string())?.contains_key(&key) {
         return Ok(()); // already watching
     }
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx).map_err(|e| e.to_string())?;
     watcher
         .watch(
-            std::path::Path::new(&project_root),
+            std::path::Path::new(&key),
             notify::RecursiveMode::Recursive,
         )
         .map_err(|e| e.to_string())?;
 
-    let watch_root = std::path::PathBuf::from(&project_root);
+    let watch_root = std::path::PathBuf::from(&key);
     let app_handle = app.clone();
-    // Bridge the blocking notify receiver into an async emitter:
-    // a dedicated OS thread owns `rx`, debounces, and forwards events
-    // through a tokio channel. The thread ends when the app exits.
     let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
     std::thread::spawn(move || {
         let mut last_emit: HashMap<String, std::time::Instant> = HashMap::new();
@@ -439,6 +447,10 @@ pub fn index_watch_start(
                 Remove(_) => "removed",
                 _ => continue,
             };
+            let now = std::time::Instant::now();
+            if last_emit.len() > 2000 {
+                last_emit.retain(|_, t| now.duration_since(*t).as_secs() < 60);
+            }
             for p in evt.paths {
                 if !p.starts_with(&watch_root) {
                     continue;
@@ -450,7 +462,6 @@ pub fn index_watch_start(
                 }) {
                     continue;
                 }
-                let now = std::time::Instant::now();
                 if let Some(last) = last_emit.get(&ps) {
                     if now.duration_since(*last).as_millis() < 500 {
                         continue; // debounced
@@ -478,16 +489,37 @@ pub fn index_watch_start(
     watchers()
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(project_root, watcher);
+        .insert(key, watcher);
     Ok(())
 }
 
 /// Stop watching a project root. Dropping the watcher ends notifications.
 #[tauri::command(rename_all = "snake_case")]
 pub fn index_watch_stop(project_root: String) -> Result<(), String> {
+    let key = canonical_watch_key(&project_root).unwrap_or(project_root);
     watchers()
         .lock()
         .map_err(|e| e.to_string())?
-        .remove(&project_root);
+        .remove(&key);
     Ok(())
+}
+
+/// Return true if `project_root` is currently being watched.
+#[tauri::command(rename_all = "snake_case")]
+pub fn index_watch_status(project_root: String) -> Result<bool, String> {
+    let key = match canonical_watch_key(&project_root) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    };
+    Ok(watchers()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&key))
+}
+
+/// Drop every active file watcher on app exit.
+pub fn shutdown_all() {
+    if let Ok(mut w) = watchers().lock() {
+        w.clear();
+    }
 }

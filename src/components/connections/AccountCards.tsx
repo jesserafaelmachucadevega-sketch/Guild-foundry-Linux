@@ -224,6 +224,8 @@ function EmailCard({ onToast }: { onToast: (msg: string) => void }): React.React
       await invoke('secret_delete', { key: 'gfa-email:default' }).catch(() => {});
       await invoke('settings_set', { key: 'email.account', value: null });
       setHasPass(false);
+      setPassword('');
+      setForm((f) => ({ ...f, user: '', from_name: '' }));
       setTest(null);
       onToast('Email account removed');
     } catch (e) {
@@ -288,13 +290,30 @@ function EmailCard({ onToast }: { onToast: (msg: string) => void }): React.React
           IMAP host
           <input className="gf-input" value={form.imap_host} onChange={(e) => setForm((f) => ({ ...f, imap_host: e.target.value }))} placeholder="imap.example.com" />
         </label>
+        <div className="gf-row" style={{ gap: 8, marginTop: 6 }}>
+          <label className="gf-label" style={{ ...labelStyle, flex: 1, marginTop: 0 }}>
+            IMAP port
+            <input className="gf-input" type="number" min={1} max={65535} value={form.imap_port} onChange={(e) => setForm((f) => ({ ...f, imap_port: Number(e.target.value) || 993 }))} />
+          </label>
+          <label className="gf-label" style={{ ...labelStyle, flex: 1, marginTop: 0 }}>
+            SMTP port
+            <input className="gf-input" type="number" min={1} max={65535} value={form.smtp_port} onChange={(e) => setForm((f) => ({ ...f, smtp_port: Number(e.target.value) || 587 }))} />
+          </label>
+          <label className="gf-label" style={{ ...labelStyle, flex: 1, marginTop: 0 }}>
+            Security
+            <select className="gf-input" value={form.security} onChange={(e) => setForm((f) => ({ ...f, security: e.target.value === 'starttls' ? 'starttls' : 'tls' }))}>
+              <option value="tls">TLS</option>
+              <option value="starttls">STARTTLS</option>
+            </select>
+          </label>
+        </div>
         <label className="gf-label" style={labelStyle}>
           SMTP host
           <input className="gf-input" value={form.smtp_host} onChange={(e) => setForm((f) => ({ ...f, smtp_host: e.target.value }))} placeholder="smtp.example.com" />
         </label>
         <label className="gf-label" style={labelStyle}>
           From name (optional)
-          <input className="gf-input" value={form.from_name} onChange={(e) => setForm((f) => ({ ...f, from_name: e.target.value }))} placeholder="Jesse" />
+          <input className="gf-input" value={form.from_name} onChange={(e) => setForm((f) => ({ ...f, from_name: e.target.value }))} placeholder="Your name" />
         </label>
       </details>
       <div className="gf-row" style={{ marginTop: 8 }}>
@@ -304,7 +323,7 @@ function EmailCard({ onToast }: { onToast: (msg: string) => void }): React.React
         <button className="gf-btn gf-btn-sm" onClick={() => void testConn()} disabled={busy || !hasPass} title={hasPass ? 'Verify sign-in now' : 'Save the app password first'}>
           Test
         </button>
-        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy}>
+        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy || (!hasPass && !form.user.trim())}>
           Remove
         </button>
       </div>
@@ -387,6 +406,10 @@ function CalendarCard({ onToast }: { onToast: (msg: string) => void }): React.Re
       await invoke('secret_delete', { key: 'gfa-calendar:default' }).catch(() => {});
       await invoke('settings_set', { key: 'calendar.account', value: null });
       setHasPass(false);
+      setBaseUrl('');
+      setUser('');
+      setLabel('');
+      setPassword('');
       setTest(null);
       onToast('Calendar account removed');
     } catch (e) {
@@ -428,7 +451,7 @@ function CalendarCard({ onToast }: { onToast: (msg: string) => void }): React.Re
         <button className="gf-btn gf-btn-sm" onClick={() => void testConn()} disabled={busy || !hasPass} title={hasPass ? 'Verify sign-in now' : 'Save the password first'}>
           Test
         </button>
-        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy}>
+        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy || (!hasPass && !baseUrl.trim() && !user.trim())}>
           Remove
         </button>
       </div>
@@ -472,6 +495,7 @@ function PhoneCard({ onToast }: { onToast: (msg: string) => void }): React.React
   }, []);
 
   const toggleRecord = async (next: boolean): Promise<void> => {
+    const prev = recordCalls;
     setRecordCalls(next);
     try {
       await invoke('settings_set', { key: 'phone.record_calls', value: next });
@@ -481,6 +505,7 @@ function PhoneCard({ onToast }: { onToast: (msg: string) => void }): React.React
           : 'Call recording disabled',
       );
     } catch (e) {
+      setRecordCalls(prev);
       onToast(errText(e));
     }
   };
@@ -554,6 +579,10 @@ function PhoneCard({ onToast }: { onToast: (msg: string) => void }): React.React
       await invoke('secret_delete', { key: 'gfa-twilio:auth' }).catch(() => {});
       await invoke('settings_set', { key: 'phone.twilio', value: null });
       setHasToken(false);
+      setAccountSid('');
+      setFromNumber('');
+      setLabel('');
+      setToken('');
       setTest(null);
       onToast('Phone provider removed');
     } catch (e) {
@@ -595,7 +624,7 @@ function PhoneCard({ onToast }: { onToast: (msg: string) => void }): React.React
         <button className="gf-btn gf-btn-sm" onClick={() => void testConn()} disabled={busy || !hasToken} title={hasToken ? 'Verify credentials now' : 'Save the auth token first'}>
           Test
         </button>
-        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy}>
+        <button className="gf-btn gf-btn-sm" onClick={() => void remove()} disabled={busy || (!hasToken && !accountSid.trim())}>
           Remove
         </button>
         <button
@@ -774,6 +803,22 @@ function LocalVoiceCard({ onToast }: { onToast: (msg: string) => void }): React.
         <button className="gf-btn gf-btn-sm" onClick={() => void saveKokoro()} disabled={busy}>
           Save Kokoro
         </button>
+        <button
+          className="gf-btn gf-btn-sm"
+          onClick={() => {
+            setKokoroDir('');
+            setBusy(true);
+            void invoke('media_local_set_model', { kind: 'kokoro', path: '' })
+              .then(() => refresh())
+              .then(() => onToast('Kokoro directory cleared — cloud speech is the fallback'))
+              .catch((e) => onToast(errText(e)))
+              .finally(() => setBusy(false));
+          }}
+          disabled={busy}
+          title="Clear Kokoro directory and fall back to cloud speech"
+        >
+          Use cloud
+        </button>
       </div>
       {status?.kokoro && status.kokoro.voices.length > 0 && (
         <div className="gf-row" style={{ marginTop: 8 }}>
@@ -818,6 +863,7 @@ function GcalCard({ onToast }: { onToast: (msg: string) => void }): React.ReactE
     try {
       const st = await invoke<GcalStatus>('gcal_status');
       setStatus(st);
+      if (st.phase === 'waiting') setPolling(true);
       const keys = await invoke<string[]>('secret_list_keys');
       setHasSecret(keys.includes('gfa-gcal:client-secret'));
     } catch {
@@ -889,11 +935,45 @@ function GcalCard({ onToast }: { onToast: (msg: string) => void }): React.ReactE
     }
   };
 
+  const cancelConnect = async (): Promise<void> => {
+    setBusy(true);
+    try {
+      await invoke('gcal_cancel_connect');
+      setPolling(false);
+      onToast('Google Calendar sign-in cancelled');
+      await refresh();
+    } catch (e) {
+      onToast(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const disconnect = async (): Promise<void> => {
+    if (!window.confirm('Disconnect Google Calendar? Saved OAuth tokens will be revoked locally.')) return;
     setBusy(true);
     try {
       await invoke('gcal_disconnect');
+      setPolling(false);
       onToast('Google Calendar disconnected');
+      await refresh();
+    } catch (e) {
+      onToast(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearClient = async (): Promise<void> => {
+    if (!window.confirm('Clear saved Google OAuth client ID, secret, and tokens?')) return;
+    setBusy(true);
+    try {
+      await invoke('gcal_clear_client');
+      setPolling(false);
+      setClientId('');
+      setSecret('');
+      setHasSecret(false);
+      onToast('Google Calendar client cleared');
       await refresh();
     } catch (e) {
       onToast(errText(e));
@@ -937,21 +1017,32 @@ function GcalCard({ onToast }: { onToast: (msg: string) => void }): React.ReactE
           placeholder={hasSecret ? '••••••••' : 'GOCSPX-…'}
         />
       </label>
-      <div className="gf-row" style={{ marginTop: 8 }}>
+      <div className="gf-row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
         <button className="gf-btn gf-btn-sm" onClick={() => void save()} disabled={busy}>
           Save client
         </button>
-        <button
-          className="gf-btn gf-btn-sm"
-          onClick={() => void connect()}
-          disabled={busy || !status?.configured}
-          title={status?.configured ? 'Open the Google sign-in page' : 'Save the client ID first'}
-        >
-          Connect
-        </button>
+        {status?.phase === 'waiting' ? (
+          <button className="gf-btn gf-btn-sm" onClick={() => void cancelConnect()} disabled={busy}>
+            Cancel sign-in
+          </button>
+        ) : (
+          <button
+            className="gf-btn gf-btn-sm"
+            onClick={() => void connect()}
+            disabled={busy || !status?.configured}
+            title={status?.configured ? 'Open the Google sign-in page' : 'Save the client ID first'}
+          >
+            Connect
+          </button>
+        )}
         {status?.connected && (
           <button className="gf-btn gf-btn-sm" onClick={() => void disconnect()} disabled={busy}>
             Disconnect
+          </button>
+        )}
+        {(status?.configured || hasSecret) && (
+          <button className="gf-btn gf-btn-sm" onClick={() => void clearClient()} disabled={busy}>
+            Clear client
           </button>
         )}
       </div>

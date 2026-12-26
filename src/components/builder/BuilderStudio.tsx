@@ -36,7 +36,7 @@ const MODE_HELP: Record<RunMode, string> = {
   AUTONOMOUS: 'Only credentials, pushes, and releases ask.',
 };
 
-export default function BuilderStudio() {
+export default function BuilderStudio({ selectedRunId }: { selectedRunId?: string } = {}) {
   const [goal, setGoal] = useState('');
   const [mode, setMode] = useState<RunMode>('SAFE');
   const [providers, setProviders] = useState<Array<{ id: string; name: string; status: string }>>([]);
@@ -146,6 +146,16 @@ export default function BuilderStudio() {
     },
     [providerId, modelId, prompts, logLine, refreshRun, projectRoot],
   );
+
+  useEffect(() => {
+    if (!selectedRunId || runningRef.current) return;
+    void refreshRun(selectedRunId).then((r) => {
+      if (r) {
+        setGoal(r.goal);
+        setMode(r.mode as RunMode);
+      }
+    });
+  }, [selectedRunId, refreshRun]);
 
   useEffect(
     () => () => {
