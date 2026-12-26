@@ -662,14 +662,11 @@ function LocalVoiceCard({ onToast }: { onToast: (msg: string) => void }): React.
   }, []);
 
   const save = async (): Promise<void> => {
-    if (!modelPath.trim()) {
-      onToast('Enter the path to a whisper.cpp ggml model first');
-      return;
-    }
     setBusy(true);
     try {
+      const cleared = !modelPath.trim();
       await invoke('media_local_set_model', { kind: 'whisper', path: modelPath.trim() });
-      onToast('Local Whisper model set — the mic now transcribes offline');
+      onToast(cleared ? 'Local Whisper model cleared — cloud transcription is the fallback' : 'Local Whisper model set — the mic now transcribes offline');
       await refresh();
     } catch (e) {
       onToast(errText(e));
@@ -679,14 +676,11 @@ function LocalVoiceCard({ onToast }: { onToast: (msg: string) => void }): React.
   };
 
   const saveKokoro = async (): Promise<void> => {
-    if (!kokoroDir.trim()) {
-      onToast('Enter the path to a Kokoro model directory first');
-      return;
-    }
     setBusy(true);
     try {
+      const cleared = !kokoroDir.trim();
       await invoke('media_local_set_model', { kind: 'kokoro', path: kokoroDir.trim() });
-      onToast('Kokoro set — replies can now be spoken fully offline');
+      onToast(cleared ? 'Kokoro directory cleared — cloud speech is the fallback' : 'Kokoro set — replies can now be spoken fully offline');
       await refresh();
     } catch (e) {
       onToast(errText(e));
@@ -742,6 +736,22 @@ function LocalVoiceCard({ onToast }: { onToast: (msg: string) => void }): React.
       <div className="gf-row" style={{ marginTop: 8 }}>
         <button className="gf-btn gf-btn-sm" onClick={() => void save()} disabled={busy}>
           Save
+        </button>
+        <button
+          className="gf-btn gf-btn-sm"
+          onClick={() => {
+            setModelPath('');
+            setBusy(true);
+            void invoke('media_local_set_model', { kind: 'whisper', path: '' })
+              .then(() => refresh())
+              .then(() => onToast('Local Whisper model cleared — cloud transcription is the fallback'))
+              .catch((e) => onToast(errText(e)))
+              .finally(() => setBusy(false));
+          }}
+          disabled={busy}
+          title="Remove the configured model path and fall back to cloud transcription"
+        >
+          Use cloud
         </button>
         <button className="gf-btn gf-btn-sm" onClick={() => void refresh()} disabled={busy}>
           Refresh

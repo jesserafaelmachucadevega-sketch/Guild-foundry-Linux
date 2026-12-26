@@ -127,6 +127,7 @@ export const PERM_DOMAINS: PermDomainMeta[] = [
   { id: 'external_apis', label: 'External APIs', blurb: 'Call third-party APIs beyond model providers' },
   { id: 'telephony', label: 'Phone & SMS', blurb: 'Send texts and place calls via your phone provider (costs money per use)' },
   { id: 'media', label: 'Media generation', blurb: 'Generate images via the Fal API (costs per image)' },
+  { id: 'interaction', label: 'Agent interaction', blurb: 'Ask the user questions, render artifacts, and update the avatar' },
 ];
 
 export interface PermLevelMeta {

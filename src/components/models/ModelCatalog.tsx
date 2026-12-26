@@ -72,6 +72,7 @@ export function ModelCatalog({ onToast }: Props): React.ReactElement {
   const [aliasDraft, setAliasDraft] = useState('');
 
   const [routerEnabled, setRouterEnabled] = useState(true);
+  const [routerDefault, setRouterDefault] = useState<{ provider_id: string; model_id: string } | null>(null);
   const [task, setTask] = useState('');
   const [suggestion, setSuggestion] = useState<RouterSuggestion | null>(null);
   const [routing, setRouting] = useState(false);
@@ -83,13 +84,14 @@ export function ModelCatalog({ onToast }: Props): React.ReactElement {
     }
     setLoading(true);
     try {
-      const [provs, favs, hid, als, sh, re] = await Promise.all([
+      const [provs, favs, hid, als, sh, re, rd] = await Promise.all([
         getProviders(),
         loadSetting<string[]>('models.favorites', []),
         loadSetting<string[]>('models.hidden', []),
         loadSetting<Record<string, string>>('models.aliases', {}),
         loadSetting<boolean>('models.show_hidden', false),
         loadSetting<boolean>('router.enabled', true),
+        loadSetting<{ provider_id?: string; model_id?: string } | null>('router.default', null),
       ]);
       setProviders(provs);
       setFavorites(favs);
@@ -97,6 +99,11 @@ export function ModelCatalog({ onToast }: Props): React.ReactElement {
       setAliases(als);
       setShowHidden(sh);
       setRouterEnabled(re);
+      setRouterDefault(
+        rd && typeof rd === 'object' && rd.provider_id && rd.model_id
+          ? { provider_id: rd.provider_id, model_id: rd.model_id }
+          : null,
+      );
 
       const settled = await Promise.allSettled(
         provs.map((p) => listModels(p.id)),
@@ -327,9 +334,39 @@ export function ModelCatalog({ onToast }: Props): React.ReactElement {
           </div>
         )}
         {!routerEnabled && (
-          <span className="gf-muted" style={{ fontSize: 12 }}>
-            Automatic routing is off — manual Suggest still queries the router once; pick a model below to bypass it entirely.
-          </span>
+          <>
+            <span className="gf-muted" style={{ fontSize: 12 }}>
+              Automatic routing is off — Suggest returns the default model chosen below (choose one so manual
+              suggestions can resolve).
+            </span>
+            <div className="gf-row" style={{ marginTop: 6 }}>
+              <span className="gf-label" style={{ margin: 0 }}>
+                Default model
+              </span>
+              <select
+                className="gf-select"
+                style={{ width: 'auto', maxWidth: 360 }}
+                value={routerDefault ? `${routerDefault.provider_id}::${routerDefault.model_id}` : ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) {
+                    void persist('router.default', null, () => setRouterDefault(null));
+                    return;
+                  }
+                  const [provider_id, model_id] = val.split('::');
+                  const next = { provider_id, model_id };
+                  void persist('router.default', next, () => setRouterDefault(next));
+                }}
+              >
+                <option value="">— none —</option>
+                {entries.map((e) => (
+                  <option key={e.id} value={`${e.provider_id}::${e.model_id}`}>
+                    {e.providerName} · {e.display}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
         )}
       </div>
 

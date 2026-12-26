@@ -30,6 +30,18 @@ function csvToList(s: string): string[] {
   return s.split(',').map((x) => x.trim()).filter((x) => x.length > 0);
 }
 
+/** MCP `resources/list` / `prompts/list` return JSON-RPC result objects, not
+ * plain arrays. Normalize both shapes for display. */
+function unwrapList(res: unknown, key: 'resources' | 'prompts'): unknown[] {
+  if (Array.isArray(res)) return res;
+  if (res && typeof res === 'object') {
+    const o = res as Record<string, unknown>;
+    if (Array.isArray(o[key])) return o[key] as unknown[];
+    if (Array.isArray(o.items)) return o.items as unknown[];
+  }
+  return [];
+}
+
 function pairsToMap(s: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of s.split('\n')) {
@@ -232,14 +244,14 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
       }
       // Best-effort: resources + prompts share the expanded view.
       try {
-        const rs = await invoke<unknown[]>('mcp_list_resources', { server_id: v.id });
-        setResources((r) => ({ ...r, [v.id]: rs ?? [] }));
+        const rs = await invoke<unknown>('mcp_list_resources', { server_id: v.id });
+        setResources((r) => ({ ...r, [v.id]: unwrapList(rs, 'resources') }));
       } catch {
         /* servers without resources just show tools */
       }
       try {
-        const ps = await invoke<unknown[]>('mcp_list_prompts', { server_id: v.id });
-        setPrompts((p) => ({ ...p, [v.id]: ps ?? [] }));
+        const ps = await invoke<unknown>('mcp_list_prompts', { server_id: v.id });
+        setPrompts((p) => ({ ...p, [v.id]: unwrapList(ps, 'prompts') }));
       } catch {
         /* servers without prompts just show tools */
       }
@@ -384,10 +396,20 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                     <span className={`mcp-badge ${v.enabled ? 'mcp-ok' : ''}`}>
                       {v.enabled ? 'enabled' : 'disabled'}
                     </span>{' '}
-                    <span className="mcp-badge">{v.transport === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP'}</span>{' '}
+                    <span className="mcp-badge">
+                      {v.transport === 'stdio'
+                        ? 'stdio'
+                        : v.transport === 'sse'
+                          ? 'HTTP+SSE'
+                          : 'Streamable HTTP'}
+                    </span>{' '}
                     {authBadge(v)}
                   </div>
-                  <div className="mcp-muted mcp-small mcp-mono">{v.url}</div>
+                  <div className="mcp-muted mcp-small mcp-mono">
+                    {v.transport === 'stdio'
+                      ? [v.command, ...(v.args ?? [])].filter(Boolean).join(' ')
+                      : v.url}
+                  </div>
                 </div>
 
                 {test && (
@@ -660,6 +682,11 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       <span>Redirect URI (optional)</span>
                       <input className="gf-input mcp-mono" placeholder="http://127.0.0.1:18793/oauth/callback" value={form.oauth_redirect_uri ?? ''} onChange={(e) => set('oauth_redirect_uri', e.target.value)} />
                     </label>
+                    {editingId && (
+                      <p className="mcp-muted mcp-small">
+                        Leave these OAuth fields blank to keep the stored configuration unchanged.
+                      </p>
+                    )}
                   </>
                 )}
                 <label className="mcp-field">

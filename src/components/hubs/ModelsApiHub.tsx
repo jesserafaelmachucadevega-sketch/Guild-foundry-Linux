@@ -11,13 +11,14 @@ import { getProviders, type ModelInfo, type ProviderSummary } from '../../lib/pr
 import { ProvidersPanel } from '../providers/ProvidersPanel';
 import { ModelCatalog } from '../models/ModelCatalog';
 import { LocalModels } from '../models/LocalModels';
+import { ModelDownload } from '../models/ModelDownload';
 import './hub.css';
 
 interface Props {
   onToast: (t: string) => void;
 }
 
-type HubTab = 'providers' | 'catalog' | 'aliases' | 'local';
+type HubTab = 'providers' | 'catalog' | 'download' | 'aliases' | 'local';
 
 function AliasesPanel({ onToast }: Props): React.ReactElement {
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
@@ -145,6 +146,7 @@ export function ModelsApiHub({ onToast }: Props): React.ReactElement {
               [
                 ['providers', 'API Keyring & Providers'],
                 ['catalog', 'Model Catalog & Router'],
+                ['download', 'Model Download'],
                 ['local', 'Local Models (GGUF)'],
                 ['aliases', 'Model Aliases'],
               ] as [HubTab, string][]
@@ -158,6 +160,7 @@ export function ModelsApiHub({ onToast }: Props): React.ReactElement {
         <div className="hub-fill">
           {tab === 'providers' && <ProvidersPanel onToast={onToast} />}
           {tab === 'catalog' && <ModelCatalog onToast={onToast} />}
+          {tab === 'download' && <ModelDownload onToast={onToast} />}
           {tab === 'local' && <LocalModels onToast={onToast} />}
           {tab === 'aliases' && <AliasesPanel onToast={onToast} />}
         </div>

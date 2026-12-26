@@ -245,7 +245,7 @@ export function ToolPanel({ onToast }: Props): React.ReactElement {
                         title={
                           canTest
                             ? 'Run a safe self-test of this tool'
-                            : 'Test runs are only available for ready, low-risk tools'
+                            : 'Built-in self-test samples exist only for user.ask; test other tools from the Agent or Terminal'
                         }
                         onClick={() => void testRun(t.name)}
                       >

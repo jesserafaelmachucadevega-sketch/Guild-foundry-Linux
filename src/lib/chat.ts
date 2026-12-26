@@ -31,6 +31,9 @@ export interface StreamCallbacks {
   onDelta: (delta: string) => void;
   onDone: (stats: { latencyMs: number; promptTokens?: number; completionTokens?: number }) => void;
   onError: (err: Error) => void;
+  /** Optional explicit cancellation hook. When omitted, cancel reports a
+   *  rejected error so promise-based callers never hang forever. */
+  onCancelled?: () => void;
 }
 
 export interface ChatOptions {
@@ -127,5 +130,7 @@ export async function streamChat(
     settled = true;
     void unlisten();
     void invoke('provider_chat_cancel', { stream_id: streamId }).catch(() => undefined);
+    if (cb.onCancelled) cb.onCancelled();
+    else cb.onError(new Error('cancelled by user'));
   };
 }

@@ -48,7 +48,16 @@ export function BuilderHub({ onToast }: Props): React.ReactElement {
           </span>
         </div>
         <div className="hub-fill">
-          {tab === 'workspace' && <BuilderStudio />}
+          <div
+            style={{
+              display: tab === 'workspace' ? 'flex' : 'none',
+              flex: 1,
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <BuilderStudio />
+          </div>
           {tab === 'runs' && (
             <div className="gf-pane" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
               <RunHistory

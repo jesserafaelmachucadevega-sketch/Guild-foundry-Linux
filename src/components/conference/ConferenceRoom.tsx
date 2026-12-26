@@ -186,7 +186,6 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
     };
   }, [panes]);
 
-  useEffect(() => () => stopSpeech(), []);
   const [phase, setPhase] = useState<DebatePhase>('idle');
   const [roundIndex, setRoundIndex] = useState(-1);
   const [topic, setTopic] = useState('');
@@ -201,6 +200,31 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
   const ctrl = useRef({ paused: false, stopped: false });
   const cancels = useRef<Array<(() => void) | null>>([]);
   const stopRejects = useRef<Array<(() => void) | null>>([]);
+
+  // Leaving the room must not leave model calls running (costs money). Stop
+  // speech, cancel every active stream, and release any pending turn waits.
+  useEffect(
+    () => () => {
+      stopSpeech();
+      ctrl.current.stopped = true;
+      ctrl.current.paused = false;
+      cancels.current.forEach((c) => {
+        try {
+          c?.();
+        } catch {
+          /* best-effort */
+        }
+      });
+      stopRejects.current.forEach((rej) => {
+        try {
+          rej?.();
+        } catch {
+          /* already settled */
+        }
+      });
+    },
+    [],
+  );
   const roundTexts = useRef<Record<number, string[]>>({});
   const participantsRef = useRef(participants);
   participantsRef.current = participants;

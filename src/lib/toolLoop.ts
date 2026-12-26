@@ -54,6 +54,7 @@ export type ToolLoopStatus =
   | 'max_turns'
   | 'approval_required'
   | 'user_input_required'
+  | 'cancelled'
   | 'error';
 
 export type ToolLoopEvent =
@@ -135,6 +136,7 @@ function collectTurn(
         },
         onDone: () => resolve(text),
         onError: (e) => reject(e),
+        onCancelled: () => reject(new Error('cancelled by user')),
       },
     )
       .then((cancel) => onCancel(cancel))
@@ -163,7 +165,15 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
       const handshake = await invoke<ToolHandshake>('tool_handshake', {
         session_id: opts.sessionId,
       });
-      if (cancelled) return;
+      if (cancelled) {
+        opts.onEvent({
+          type: 'loop_end',
+          status: 'cancelled',
+          finalText: '',
+          detail: 'cancelled by user',
+        });
+        return;
+      }
       opts.onEvent({ type: 'handshake', manifest: handshake.manifest });
       // Quota awareness: free-tier models are told their budget so they spend
       // turns wisely. Paid/local models get no notice (None) — no constraint.
@@ -199,7 +209,15 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
             cancelStream = c;
           },
         );
-        if (cancelled) break;
+        if (cancelled) {
+          opts.onEvent({
+            type: 'loop_end',
+            status: 'cancelled',
+            finalText,
+            detail: 'cancelled by user',
+          });
+          return;
+        }
         finalText = text;
         opts.onEvent({ type: 'assistant_done', turn, text });
         messages.push({ role: 'assistant', content: text });
@@ -289,16 +307,21 @@ export function runToolLoop(opts: ToolLoopOptions): { cancel: () => void } {
 
       opts.onEvent({
         type: 'loop_end',
-        status: cancelled ? 'done' : 'max_turns',
+        status: cancelled ? 'cancelled' : 'max_turns',
         finalText,
         detail: cancelled ? 'cancelled by user' : `reached maxTurns=${opts.maxTurns}`,
       });
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (cancelled) {
+        opts.onEvent({ type: 'loop_end', status: 'cancelled', finalText: '', detail: 'cancelled by user' });
+        return;
+      }
       opts.onEvent({
         type: 'loop_end',
         status: 'error',
         finalText: '',
-        detail: err instanceof Error ? err.message : String(err),
+        detail,
       });
     }
   })();

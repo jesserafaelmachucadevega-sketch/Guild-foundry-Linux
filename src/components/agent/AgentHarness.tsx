@@ -37,6 +37,7 @@ import {
 } from '../../lib/providers';
 import { generateSuggestions } from '../../lib/suggestions';
 import { stripMachineSyntax } from '../../lib/sanitize';
+import { compressText, fitToBudget, truncatePreserve } from '../../lib/contextEngine';
 import type { ChatMsg } from '../../lib/chat';
 import type { Artifact, ArtifactKind, ChatMessage } from '../../lib/types';
 import type { NavSection } from '../AppShell';
@@ -48,6 +49,7 @@ import { getSpeechEnabled, speakText } from '../voice/speech';
 import { MemoryTabs } from '../memory/MemoryTabs';
 import { AvatarPicker } from '../avatar/AvatarPicker';
 import { FloatingShell } from '../common/FloatingWindow';
+import { saveRecoveryPoint } from '../diagnostics/CrashRecovery';
 import './agent.css';
 
 interface Props {
@@ -57,7 +59,7 @@ interface Props {
   variant?: 'agent' | 'projects';
 }
 
-const DEFAULT_AGENT_PROMPT = `You are the user's personal AI companion inside Guild Foundry. The user's name is Jesse.
+const DEFAULT_AGENT_PROMPT = `You are the user's personal AI companion inside Guild Foundry.
 Help with daily work: email triage, calendar and reminders, web research, creditor outreach scripts,
 files, projects, and media creation. Be warm, direct, and concise.
 
@@ -142,6 +144,10 @@ interface SamplingConfig {
   temperature?: number;
   topP?: number;
   topK?: number;
+  seed?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  stop?: string[];
 }
 
 interface TraceEntry {
@@ -466,11 +472,19 @@ function SamplingEditor({
   const [temperature, setTemperature] = useState(sampling.temperature?.toString() ?? '');
   const [topP, setTopP] = useState(sampling.topP?.toString() ?? '');
   const [topK, setTopK] = useState(sampling.topK?.toString() ?? '');
+  const [seed, setSeed] = useState(sampling.seed?.toString() ?? '');
+  const [presence, setPresence] = useState(sampling.presencePenalty?.toString() ?? '');
+  const [frequency, setFrequency] = useState(sampling.frequencyPenalty?.toString() ?? '');
+  const [stop, setStop] = useState((sampling.stop ?? []).join(', '));
 
   useEffect(() => {
     setTemperature(sampling.temperature?.toString() ?? '');
     setTopP(sampling.topP?.toString() ?? '');
     setTopK(sampling.topK?.toString() ?? '');
+    setSeed(sampling.seed?.toString() ?? '');
+    setPresence(sampling.presencePenalty?.toString() ?? '');
+    setFrequency(sampling.frequencyPenalty?.toString() ?? '');
+    setStop((sampling.stop ?? []).join(', '));
   }, [sampling, providerId]);
 
   const parse = (s: string, min: number, max: number): number | undefined => {
@@ -478,6 +492,20 @@ function SamplingEditor({
     const n = Number(s);
     if (!Number.isFinite(n)) return undefined;
     return Math.min(max, Math.max(min, n));
+  };
+
+  const parseSeed = (s: string): number | undefined => {
+    if (!s.trim()) return undefined;
+    const n = Number(s);
+    return Number.isFinite(n) && Number.isInteger(n) ? n : undefined;
+  };
+
+  const parseStop = (s: string): string[] | undefined => {
+    const parts = s
+      .split(/[,\n]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts : undefined;
   };
 
   return (
@@ -499,6 +527,32 @@ function SamplingEditor({
         Top K (0–200)
         <input className="gf-input" value={topK} onChange={(e) => setTopK(e.target.value)} placeholder="provider default" />
       </label>
+      <label className="gf-label">
+        Seed
+        <input className="gf-input" value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="provider default" />
+      </label>
+      <label className="gf-label">
+        Presence penalty (-2 to 2)
+        <input
+          className="gf-input"
+          value={presence}
+          onChange={(e) => setPresence(e.target.value)}
+          placeholder="provider default"
+        />
+      </label>
+      <label className="gf-label">
+        Frequency penalty (-2 to 2)
+        <input
+          className="gf-input"
+          value={frequency}
+          onChange={(e) => setFrequency(e.target.value)}
+          placeholder="provider default"
+        />
+      </label>
+      <label className="gf-label">
+        Stop sequences (comma-separated)
+        <input className="gf-input" value={stop} onChange={(e) => setStop(e.target.value)} placeholder="optional" />
+      </label>
       <div className="gf-row" style={{ gap: 8, marginTop: 4 }}>
         <button
           className="gf-btn gf-btn-sm"
@@ -507,6 +561,10 @@ function SamplingEditor({
               temperature: parse(temperature, 0, 2),
               topP: parse(topP, 0, 1),
               topK: parse(topK, 0, 200),
+              seed: parseSeed(seed),
+              presencePenalty: parse(presence, -2, 2),
+              frequencyPenalty: parse(frequency, -2, 2),
+              stop: parseStop(stop),
             })
           }
         >
@@ -517,7 +575,7 @@ function SamplingEditor({
         </button>
       </div>
       <p className="conn-note" style={{ margin: '4px 0 0' }}>
-        Applies to every request for this provider. Local GGUF models honor all three; cloud providers apply the ones
+        Applies to every request for this provider. Local GGUF models honor all of these; cloud providers apply the ones
         they support.
       </p>
     </div>
@@ -534,7 +592,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
   const [providerId, setProviderId] = useState('');
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [modelId, setModelId] = useState('');
-  const [thread, setThread] = useState<ThreadMsg[]>([]);
+  const [thread, setThreadState] = useState<ThreadMsg[]>([]);
   const [trace, setTrace] = useState<TraceEntry[]>([]);
   const [showTrace, setShowTrace] = useState(false);
   const [input, setInput] = useState('');
@@ -562,8 +620,9 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
     void invoke<PersistedGate | null>('settings_get', { key: GATE_SETTINGS_KEY })
       .then((g) => {
         if (!g || g.agentId !== agentId) return;
-        setRunning(false);
+        markRunning(false);
         setToolActive(false);
+        asstFullRef.current = g.prevText || '';
         if (g.kind === 'approval') {
           setPendingApproval({ call: g.call, callId: g.callId, prevText: g.prevText });
         } else {
@@ -603,12 +662,29 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const cancelRef = useRef<(() => void) | null>(null);
+  const threadRef = useRef<ThreadMsg[]>([]);
+  const runningRef = useRef(false);
+  const setThreadSync = useCallback((updater: React.SetStateAction<ThreadMsg[]>) => {
+    const prev = threadRef.current;
+    const next =
+      typeof updater === 'function'
+        ? (updater as (p: ThreadMsg[]) => ThreadMsg[])(prev)
+        : updater;
+    threadRef.current = next;
+    setThreadState(next);
+  }, []);
+  const markRunning = useCallback((v: boolean) => {
+    runningRef.current = v;
+    setRunning(v);
+  }, []);
   const asstIdRef = useRef<string | null>(null);
   const asstFullRef = useRef('');
   const callArgsRef = useRef(new Map<string, ToolCall>());
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const threadContainerRef = useRef<HTMLDivElement | null>(null);
   const historyReadyRef = useRef(false);
+  const preferredProviderRef = useRef('');
+  const preferredModelRef = useRef('');
   const desktop = isDesktop();
 
   const pushTrace = useCallback((kind: TraceEntry['kind'], label: string, detail?: string) => {
@@ -620,7 +696,15 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       try {
         const list = await listModels(pid);
         setModels(list ?? []);
-        setModelId((prev) => (prev && (list ?? []).some((m) => m.model_id === prev) ? prev : (list[0]?.model_id ?? '')));
+        const preferred =
+          pid === preferredProviderRef.current ? preferredModelRef.current : '';
+        setModelId((prev) =>
+          prev && (list ?? []).some((m) => m.model_id === prev)
+            ? prev
+            : preferred && (list ?? []).some((m) => m.model_id === preferred)
+              ? preferred
+              : (list[0]?.model_id ?? ''),
+        );
       } catch {
         setModels([]);
         setModelId('');
@@ -635,6 +719,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       setProviders(list ?? []);
       setProviderId((prev) => {
         if (prev && (list ?? []).some((p) => p.id === prev)) return prev;
+        const saved = preferredProviderRef.current;
+        if (saved && (list ?? []).some((p) => p.id === saved)) return saved;
         const connected = (list ?? []).find((p) => p.status === 'connected');
         return connected?.id ?? list[0]?.id ?? '';
       });
@@ -645,7 +731,19 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   useEffect(() => {
     if (!desktop) return;
-    void reloadProviders();
+    void (async () => {
+      try {
+        const [sp, sm] = await Promise.all([
+          invoke<string | null>('settings_get', { key: 'agent.active_provider' }),
+          invoke<string | null>('settings_get', { key: 'agent.active_model' }),
+        ]);
+        if (typeof sp === 'string') preferredProviderRef.current = sp;
+        if (typeof sm === 'string') preferredModelRef.current = sm;
+      } catch {
+        /* first run */
+      }
+      await reloadProviders();
+    })();
     void invoke<Array<{ name: string; domain: string }>>('tool_list')
       .then((defs) => {
         const map: Record<string, string> = {};
@@ -680,7 +778,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
            await invoke('settings_set', { key: 'agent.thread_history', value: null }).catch(() => undefined);
          }
          if (Array.isArray(saved) && saved.length > 0) {
-           setThread(saved);
+           setThreadSync(saved);
            setReactions(saved.reduce((acc, m) => {
              // Reactions are stored in thread message metadata
              const msgReactions = m.reactions;
@@ -740,7 +838,17 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
         }
         const num = (x: unknown): number | undefined =>
           typeof x === 'number' && Number.isFinite(x) ? x : undefined;
-        setSampling({ temperature: num(v.temperature), topP: num(v.topP), topK: num(v.topK) });
+        setSampling({
+          temperature: num(v.temperature),
+          topP: num(v.topP),
+          topK: num(v.topK),
+          seed: num(v.seed),
+          presencePenalty: num(v.presencePenalty),
+          frequencyPenalty: num(v.frequencyPenalty),
+          stop: Array.isArray(v.stop)
+            ? v.stop.filter((x): x is string => typeof x === 'string' && x.length > 0)
+            : undefined,
+        });
       })
       .catch(() => setSampling({}));
   }, [desktop, providerId]);
@@ -824,23 +932,23 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   const transcript = useCallback((): ChatMsg[] => {
     const out: ChatMsg[] = [];
-    for (const m of thread) {
+    for (const m of threadRef.current) {
       if (m.role === 'user') out.push({ role: 'user', content: m.text });
       else if (m.role === 'assistant') out.push({ role: 'assistant', content: m.full ?? m.text });
     }
     return out.slice(-12);
-  }, [thread]);
+  }, []);
 
   const finishTurn = useCallback(
     (status: string, detail?: string) => {
-      setRunning(false);
+      markRunning(false);
       setToolActive(false);
       pushTrace('info', `Turn ${status}`, detail);
       if (status === 'done') {
         const t = transcript();
         const pid = providerId;
         const mid = modelId;
-        const cid = sessionId;
+        const cid = conversationId;
         void generateSuggestions({ conversationId: cid, providerId: pid, modelId: mid, transcript: t })
           .then(() => setSuggestToken((n) => n + 1))
           .catch(() => undefined);
@@ -853,7 +961,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           .catch(() => undefined);
       }
     },
-    [providerId, modelId, sessionId, transcript, pushTrace],
+    [providerId, modelId, conversationId, transcript, pushTrace, markRunning],
   );
 
   /** Settle an inline activity chip once its tool result arrives. */
@@ -865,7 +973,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       ms?: number,
       patch?: Partial<ActivityItem>,
     ) => {
-      setThread((prev) =>
+      setThreadSync((prev) =>
         prev.map((m) => {
           if (!m.activity?.some((a) => a.id === callId)) return m;
           return {
@@ -893,7 +1001,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           if (!id) break;
           asstFullRef.current += e.delta;
           const chunk = e.delta;
-          setThread((prev) => prev.map((m) => (m.id === id ? { ...m, text: m.text + chunk, full: (m.full ?? '') + chunk } : m)));
+          setThreadSync((prev) => prev.map((m) => (m.id === id ? { ...m, text: m.text + chunk, full: (m.full ?? '') + chunk } : m)));
           break;
         }
         case 'assistant_done': {
@@ -901,7 +1009,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           asstFullRef.current = e.text;
           if (id) {
             const display = stripToolFences(e.text) || '(working…)';
-            setThread((prev) => prev.map((m) => (m.id === id ? { ...m, text: display, full: e.text } : m)));
+            setThreadSync((prev) => prev.map((m) => (m.id === id ? { ...m, text: display, full: e.text } : m)));
           }
           break;
         }
@@ -922,14 +1030,14 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               status: 'running',
               args: capArgs(e.call.args),
             };
-            setThread((prev) =>
+            setThreadSync((prev) =>
               prev.map((m) => (m.id === target ? { ...m, activity: [...(m.activity ?? []), item] } : m)),
             );
           }
           if ((e.call.tool === 'media.generate_image' || e.call.tool === 'media.generate_video') && asstIdRef.current) {
             const id = asstIdRef.current;
             const kind: 'image' | 'video' = e.call.tool === 'media.generate_video' ? 'video' : 'image';
-            setThread((prev) =>
+            setThreadSync((prev) =>
               prev.map((m) => (m.id === id ? { ...m, media: [...m.media, { kind, path: '' }] } : m)),
             );
           }
@@ -949,9 +1057,10 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           pushTrace('tool_result', `${r.tool} — ${r.ok ? 'ok' : `FAILED [${r.code}]`} (${r.duration_ms}ms)`, r.ok ? undefined : (r.error ?? undefined));
           const media = extractMedia(r.tool, r.ok ? r.output : null);
           const artifact = extractArtifact(r.ok ? r.output : null);
+          const isMediaTool = r.tool === 'media.generate_image' || r.tool === 'media.generate_video';
           if ((media || artifact) && asstIdRef.current) {
             const id = asstIdRef.current;
-            setThread((prev) =>
+            setThreadSync((prev) =>
               prev.map((m) => {
                 if (m.id !== id) return m;
                 let nextMedia = m.media;
@@ -967,6 +1076,14 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                   artifacts: artifact ? [...m.artifacts, artifact] : m.artifacts,
                 };
               }),
+            );
+          } else if (isMediaTool && !r.ok && asstIdRef.current) {
+            // Failed/denied media call: remove the stuck "Generating…" card.
+            const id = asstIdRef.current;
+            setThreadSync((prev) =>
+              prev.map((m) =>
+                m.id === id ? { ...m, media: m.media.filter((x) => x.path || x.url) } : m,
+              ),
             );
           }
           if (r.needs_approval) {
@@ -1027,14 +1144,19 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           break;
         }
         case 'loop_end':
+          void invoke('crash_state_clear').catch(() => undefined);
           if (e.status === 'approval_required' || e.status === 'user_input_required') {
-            setRunning(false);
+            markRunning(false);
             setToolActive(false);
             pushTrace('gate', `Waiting on you — ${e.status}`, e.detail);
-          } else if (e.status === 'error') {
-            setRunning(false);
+          } else if (e.status === 'cancelled') {
+            markRunning(false);
             setToolActive(false);
-            setThread((prev) => [...prev, { id: newId('sys'), role: 'system', text: `Loop error: ${e.detail ?? 'unknown'}`, media: [], artifacts: [], ts: Date.now() }]);
+            pushTrace('info', 'Stopped by user', e.detail);
+          } else if (e.status === 'error') {
+            markRunning(false);
+            setToolActive(false);
+            setThreadSync((prev) => [...prev, { id: newId('sys'), role: 'system', text: `Loop error: ${e.detail ?? 'unknown'}`, media: [], artifacts: [], ts: Date.now() }]);
             pushTrace('info', 'Turn error', e.detail);
           } else {
             finishTurn(e.status, e.detail);
@@ -1042,32 +1164,40 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           break;
       }
     },
-    [finishTurn, pushTrace, settleActivity, autoAllowReads],
+    [finishTurn, pushTrace, settleActivity, autoAllowReads, markRunning, agentId, onToast],
   );
 
-  /** Token-budgeted transcript for model context — model-agnostic by design. */
-  const buildHistory = useCallback((): ChatMsg[] => {
-    const budget = 120_000; // ≈30k tokens — safe headroom for cloud + local models
-    const picked: ChatMsg[] = [];
-    let used = 0;
-    for (let i = thread.length - 1; i >= 0; i -= 1) {
-      const m = thread[i];
+  /** Token-budgeted transcript for model context — model-agnostic by design.
+   *  Uses the Phase 6 context engine (compression, relevance ranking + budget,
+   *  head/tail-preserving truncation). */
+  const buildHistory = useCallback((query?: string): ChatMsg[] => {
+    const budgetTokens = 30_000; // ≈120k chars — safe headroom for cloud + local models
+    const items: Array<{ index: number; role: 'assistant' | 'user'; content: string }> = [];
+    const current = threadRef.current;
+    for (let i = 0; i < current.length; i += 1) {
+      const m = current[i];
       if (m.role === 'system') continue;
-      let content = m.text;
+      let content = compressText(m.text);
       if (m.attachText) {
         content += `\n\n[Attached document: ${m.attachName ?? 'file'}]\n${m.attachText}`;
       }
       if (!content.trim()) continue;
-      if (used + content.length > budget) break;
-      picked.unshift({ role: m.role === 'assistant' ? 'assistant' : 'user', content });
-      used += content.length;
+      items.push({ index: i, role: m.role === 'assistant' ? 'assistant' : 'user', content });
     }
-    return picked;
-  }, [thread]);
+    // Newest first so the default (no query terms) keeps recent context.
+    const newestFirst = [...items].reverse();
+    const fit = fitToBudget(newestFirst, budgetTokens, query ?? '', (it) => it.content);
+    return fit.kept
+      .sort((a, b) => a.index - b.index)
+      .map((it) => ({
+        role: it.role,
+        content: truncatePreserve(it.content, 16_000),
+      }));
+  }, []);
 
   const startLoop = useCallback(
     (userText: string, opts?: { resume?: boolean; resumeNote?: string; replyToId?: string }) => {
-      if (running) return;
+      if (runningRef.current) return;
       if (!desktop) {
         onToast('Desktop Capability Required');
         return;
@@ -1076,15 +1206,15 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
         onToast('Connect a provider first — open the Model & API Hub');
         return;
       }
-      setRunning(true);
+      markRunning(true);
       setPendingApproval(null);
       asstFullRef.current = '';
-      const history = buildHistory();
+      const history = buildHistory(userText);
       if (!opts?.resume) {
         const uid = newId('u');
         const aid = newId('a');
         asstIdRef.current = aid;
-        setThread((prev) => [
+        setThreadSync((prev) => [
           ...prev,
           { id: uid, role: 'user', text: userText, media: [], artifacts: [], ts: Date.now(), replyTo: opts?.replyToId },
           { id: aid, role: 'assistant', text: '', full: '', media: [], artifacts: [], modelName: modelId, ts: Date.now() },
@@ -1092,8 +1222,16 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       } else {
         const aid = newId('a');
         asstIdRef.current = aid;
-        setThread((prev) => [...prev, { id: aid, role: 'assistant', text: '', full: '', media: [], artifacts: [], modelName: modelId, ts: Date.now() }]);
+        setThreadSync((prev) => [...prev, { id: aid, role: 'assistant', text: '', full: '', media: [], artifacts: [], modelName: modelId, ts: Date.now() }]);
         pushTrace('info', 'Resuming loop', opts.resumeNote);
+      }
+      if (desktop) {
+        void saveRecoveryPoint({
+          section: isProjects ? 'projects' : 'agent',
+          conversationId,
+          userText: userText.slice(0, 4000),
+          at: Date.now(),
+        }).catch(() => undefined);
       }
       const handle = runToolLoop({
         providerId,
@@ -1107,30 +1245,34 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           temperature: sampling.temperature,
           topP: sampling.topP,
           topK: sampling.topK,
+          seed: sampling.seed,
+          presencePenalty: sampling.presencePenalty,
+          frequencyPenalty: sampling.frequencyPenalty,
+          stop: sampling.stop,
         },
         userMessage: userText,
         onEvent: handleEvent,
       });
       cancelRef.current = handle.cancel;
     },
-    [running, desktop, providerId, modelId, sessionId, handleEvent, onToast, pushTrace, buildHistory, sampling, agentId],
+    [desktop, providerId, modelId, sessionId, handleEvent, onToast, pushTrace, buildHistory, sampling, agentId, markRunning, agentPrompt, isProjects, conversationId],
   );
 
   const send = useCallback(
     (text: string) => {
       const t = text.trim();
-      if (!t || running || pendingApproval || pendingQuestion) return;
+      if (!t || runningRef.current || pendingApproval || pendingQuestion) return;
       setInput('');
       setReplyTo(null);
       startLoop(t);
     },
-    [running, pendingApproval, pendingQuestion, startLoop],
+    [pendingApproval, pendingQuestion, startLoop],
   );
 
   const sendWithReply = useCallback(
     (text: string) => {
       const t = text.trim();
-      if (!t || running) return;
+      if (!t || runningRef.current || pendingApproval || pendingQuestion) return;
       setInput('');
       const prefix = replyTo ? `↳ Re: ${replyTo.text.slice(0, 200)}\n\n` : '';
       const replyId = replyTo?.id;
@@ -1139,7 +1281,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       stickToBottom('smooth');
       startLoop(`${prefix}${t}`, replyId ? { replyToId: replyId } : undefined);
     },
-    [running, replyTo, startLoop, stickToBottom],
+    [pendingApproval, pendingQuestion, replyTo, startLoop, stickToBottom],
   );
 
   /** Artifact answers (polls/checklists) flow back into the loop as user input. */
@@ -1157,7 +1299,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   const saveAgentPrompt = useCallback(
     async (text: string) => {
-      const trimmed = text.trim() || DEFAULT_AGENT_PROMPT;
+      const fallback = isProjects ? DEFAULT_CODING_PROMPT : DEFAULT_AGENT_PROMPT;
+      const trimmed = text.trim() || fallback;
       setAgentPrompt(trimmed);
       try {
         let prompts: Record<string, string> = {};
@@ -1173,7 +1316,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
         onToast(e instanceof Error ? e.message : String(e));
       }
     },
-    [onToast, promptKey],
+    [onToast, promptKey, isProjects],
   );
 
   const applySampling = useCallback(
@@ -1233,7 +1376,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               name: file.name,
               data_b64: b64,
             });
-            setThread((prev) => [
+            setThreadSync((prev) => [
               ...prev,
               {
                 id,
@@ -1250,7 +1393,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               { name: file.name, data_b64: b64 },
             );
             const text = (extracted.text ?? '').trim();
-            setThread((prev) => [
+            setThreadSync((prev) => [
               ...prev,
               {
                 id,
@@ -1360,17 +1503,30 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       );
       const media = extractMedia(call.tool, result.ok ? result.output : null);
       const artifact = extractArtifact(result.ok ? result.output : null);
+      const isMediaTool = call.tool === 'media.generate_image' || call.tool === 'media.generate_video';
       if ((media || artifact) && asstIdRef.current) {
         const id = asstIdRef.current;
-        setThread((prev) =>
+        setThreadSync((prev) =>
+          prev.map((m) => {
+            if (m.id !== id) return m;
+            let nextMedia = m.media;
+            if (media) {
+              const idx = m.media.findIndex((x) => !x.path && !x.url);
+              nextMedia =
+                idx >= 0 ? m.media.map((x, i) => (i === idx ? media : x)) : [...m.media, media];
+            }
+            return {
+              ...m,
+              media: nextMedia,
+              artifacts: artifact ? [...m.artifacts, artifact] : m.artifacts,
+            };
+          }),
+        );
+      } else if (isMediaTool && !result.ok && asstIdRef.current) {
+        const id = asstIdRef.current;
+        setThreadSync((prev) =>
           prev.map((m) =>
-            m.id === id
-              ? {
-                  ...m,
-                  media: media ? [...m.media, media] : m.media,
-                  artifacts: artifact ? [...m.artifacts, artifact] : m.artifacts,
-                }
-              : m,
+            m.id === id ? { ...m, media: m.media.filter((x) => x.path || x.url) } : m,
           ),
         );
       }
@@ -1383,7 +1539,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   const approvePending = useCallback(() => {
     if (!pendingApproval) return;
-    const { call, callId } = pendingApproval;
+    const { call, callId, prevText } = pendingApproval;
+    if (prevText) asstFullRef.current = prevText;
     setPendingApproval(null);
     void approveGate(call, callId);
   }, [pendingApproval, approveGate]);
@@ -1399,7 +1556,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
    *  permission system (revocable in the Permission Center), then run it. */
   const allowAlways = useCallback(async () => {
     if (!pendingApproval) return;
-    const { call, callId } = pendingApproval;
+    const { call, callId, prevText } = pendingApproval;
+    if (prevText) asstFullRef.current = prevText;
     const domain =
       toolDomains[call.tool] ??
       (call.tool.includes('.') && !call.tool.startsWith('media.') && !call.tool.startsWith('user.')
@@ -1424,7 +1582,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   const denyPending = useCallback(() => {
     if (!pendingApproval) return;
-    const { call, callId } = pendingApproval;
+    const { call, callId, prevText } = pendingApproval;
+    if (prevText) asstFullRef.current = prevText;
     setPendingApproval(null);
     void invoke('settings_set', { key: GATE_SETTINGS_KEY, value: null }).catch(() => undefined);
     settleActivity(callId, 'failed', 'denied by you');
@@ -1434,7 +1593,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
 
   const answerPending = useCallback(() => {
     if (!pendingQuestion || !pendingQuestion.answer.trim()) return;
-    const { call, callId, answer } = pendingQuestion;
+    const { call, callId, answer, prevText } = pendingQuestion;
+    if (prevText) asstFullRef.current = prevText;
     setPendingQuestion(null);
     void invoke('settings_set', { key: GATE_SETTINGS_KEY, value: null }).catch(() => undefined);
     settleActivity(callId, 'ok', 'answered');
@@ -1445,19 +1605,19 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
   const stop = useCallback(() => {
     cancelRef.current?.();
     cancelRef.current = null;
-    setRunning(false);
+    markRunning(false);
     setToolActive(false);
     pushTrace('info', 'Stopped by user');
-  }, [pushTrace]);
+  }, [pushTrace, markRunning]);
 
   const newChat = useCallback(() => {
     cancelRef.current?.();
     cancelRef.current = null;
-    setRunning(false);
+    markRunning(false);
     setToolActive(false);
     setPendingApproval(null);
     setPendingQuestion(null);
-    setThread([]);
+    setThreadSync([]);
     setReactions({});
     setTrace([]);
     setToolCount(0);
@@ -1466,7 +1626,11 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
     callArgsRef.current.clear();
     setSessionId(newId('agent'));
     setSuggestToken(0);
-  }, []);
+    if (desktop) {
+      void invoke('harness_thread_clear', { conversation_id: conversationId }).catch(() => undefined);
+      void invoke('settings_set', { key: GATE_SETTINGS_KEY, value: null }).catch(() => undefined);
+    }
+  }, [desktop, conversationId, markRunning]);
 
   useEffect(() => () => cancelRef.current?.(), []);
 
@@ -1568,7 +1732,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                   <button className="gf-btn gf-btn-sm" onClick={() => void saveAgentPrompt(agentPrompt)}>
                     Save prompt
                   </button>
-                  <button className="gf-btn gf-btn-sm" onClick={() => void saveAgentPrompt(DEFAULT_AGENT_PROMPT)}>
+                  <button className="gf-btn gf-btn-sm" onClick={() => void saveAgentPrompt(isProjects ? DEFAULT_CODING_PROMPT : DEFAULT_AGENT_PROMPT)}>
                     Reset to default
                   </button>
                 </div>
@@ -1630,13 +1794,22 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                     const found = thread.find((t) => t.id === msg.id);
                     if (found) setReplyTo(found);
                   }}
+                  onBranch={(msgId) => {
+                    const idx = threadRef.current.findIndex((m) => m.id === msgId);
+                    if (idx < 0) return;
+                    const kept = threadRef.current.slice(0, idx + 1);
+                    setThreadSync(kept);
+                    callArgsRef.current.clear();
+                    pushTrace('info', 'Branched conversation', `kept ${kept.length} message(s)`);
+                    onToast('Branched conversation from this reply — later messages were dropped');
+                  }}
                   onEmojiReaction={(msgId, emoji) => {
                     setReactions((prev) => {
                       const existing = prev[msgId] ?? {};
                       return { ...prev, [msgId]: { ...existing, [emoji]: (existing[emoji] ?? 0) + 1 } };
                     });
                     // Also persist on the thread message itself
-                    setThread((prev) => prev.map((m) =>
+                    setThreadSync((prev) => prev.map((m) =>
                       m.id === msgId ? { ...m, reactions: { ...(m.reactions ?? {}), [emoji]: ((m.reactions?.[emoji] ?? 0) + 1) } } : m
                     ));
                   }}
@@ -1731,7 +1904,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
             ))}
           </div>
 
-          <SuggestedList conversationId={sessionId} onRun={(prompt) => send(prompt)} refreshToken={suggestToken} />
+          <SuggestedList conversationId={conversationId} onRun={(prompt) => send(prompt)} refreshToken={suggestToken} />
 
           {/* Gate cards live OUTSIDE the scroll container, pinned above the
               message box, so a pending decision can never be scrolled out of
@@ -1839,7 +2012,11 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                 Stop
               </button>
             ) : (
-              <button className="gf-btn primary" onClick={() => sendWithReply(input)} disabled={!input.trim() || !providerId}>
+              <button
+                className="gf-btn primary"
+                onClick={() => sendWithReply(input)}
+                disabled={!input.trim() || !providerId || !!pendingApproval || !!pendingQuestion}
+              >
                 Send
               </button>
             )}

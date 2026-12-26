@@ -35,8 +35,12 @@ export default function RequirementsPanel({
   const [adrConsequences, setAdrConsequences] = useState('');
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
+  const [supervisorPrompt, setSupervisorPrompt] = useState('');
 
   const load = useCallback(() => {
+    invoke<Record<string, string>>('settings_load_prompts')
+      .then((p) => setSupervisorPrompt(p?.['agent.supervisor'] ?? ''))
+      .catch(() => undefined);
     invoke<RequirementsDoc>('requirements_get', { run_id: runId })
       .then((d) => {
         setDoc(d.doc_json);
@@ -76,6 +80,7 @@ export default function RequirementsPanel({
             {
               role: 'system',
               content:
+                supervisorPrompt.trim() ||
                 'You are the Supervisor helping the user refine build requirements. Answer concisely. When the requirements look complete, say so and summarize them.',
             },
             { role: 'user', content: `Current requirements draft:\n${doc}\n\nUser question: ${q}` },

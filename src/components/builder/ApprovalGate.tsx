@@ -7,23 +7,50 @@ import { useEffect, useState } from 'react';
 import { invoke } from '../../lib/api';
 import { listen } from '@tauri-apps/api/event';
 import { audit } from '../../lib/audit';
-import type { ApprovalEvent } from './types';
+import type { ApprovalEvent, ApprovalRow } from './types';
 
-export default function ApprovalGate() {
+export default function ApprovalGate({ runId }: { runId?: string }) {
   const [pending, setPending] = useState<ApprovalEvent[]>([]);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
+    const add = (ev: ApprovalEvent) =>
+      setPending((p) => (p.some((x) => x.approval_id === ev.approval_id) ? p : [...p, ev]));
     void listen<ApprovalEvent>('agent://approval', (event) => {
-      setPending((p) => [...p, event.payload]);
+      add(event.payload);
     }).then((u) => {
-      unlisten = u;
+      if (cancelled) u();
+      else unlisten = u;
     });
-    return () => unlisten?.();
-  }, []);
+    // Catch approvals that were requested before this surface mounted (tab
+    // switch / remount) so a waiting run can never be orphaned.
+    if (runId) {
+      void invoke<ApprovalRow[]>('approval_list', { run_id: runId })
+        .then((rows) => {
+          if (cancelled) return;
+          for (const r of rows ?? []) {
+            if (r.status !== 'pending') continue;
+            add({
+              approval_id: r.id,
+              run_id: r.run_id,
+              kind: r.kind,
+              summary: r.summary,
+              payload_json: r.payload_json,
+              requested_at: r.requested_at,
+            });
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [runId]);
 
   if (pending.length === 0) return null;
   const current = pending[0];

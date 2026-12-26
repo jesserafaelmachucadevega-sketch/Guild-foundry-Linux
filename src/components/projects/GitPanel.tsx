@@ -64,12 +64,19 @@ export function GitPanel({
 
   const refresh = useCallback(async () => {
     try {
-      const [st, lg, br, rm] = await Promise.all([
+      const [st, br, rm] = await Promise.all([
         invoke<GitFileStatus[]>('git_status', { project_root: projectRoot }),
-        invoke<GitCommit[]>('git_log', { project_root: projectRoot, limit: 30 }),
-        invoke<GitBranch[]>('git_branch', { project_root: projectRoot }),
+        invoke<GitBranch[]>('git_branch', { project_root: projectRoot }).catch(() => [] as GitBranch[]),
         invoke<GitRemote[]>('git_remote', { project_root: projectRoot }).catch(() => [] as GitRemote[]),
       ]);
+      // A fresh repo has no commits, so git_log legitimately fails — keep the
+      // status and branch view instead of failing the whole refresh.
+      let lg: GitCommit[] = [];
+      try {
+        lg = await invoke<GitCommit[]>('git_log', { project_root: projectRoot, limit: 30 });
+      } catch {
+        lg = [];
+      }
       setStatus(st);
       setLog(lg);
       setBranches(br);
@@ -84,6 +91,15 @@ export function GitPanel({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const stagePath = async (path: string | null) => {
+    try {
+      await invoke('git_stage', { project_root: projectRoot, path });
+      void refresh();
+    } catch (err) {
+      onToast(errMsg(err));
+    }
+  };
 
   const loadDiff = async (path: string, staged: boolean) => {
     setSelFile(path);
@@ -258,6 +274,18 @@ export function GitPanel({
         </div>
 
         <div className="gf-section-title">Changes ({status.length})</div>
+        {status.length > 0 && (
+          <div className="gf-row" style={{ padding: '0 10px 4px', gap: 6 }}>
+            <button
+              className="gf-btn"
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => void stagePath(null)}
+              title="Stage every change in the working tree"
+            >
+              Stage all
+            </button>
+          </div>
+        )}
         {status.map((f) => (
           <div
             key={f.path}
@@ -266,6 +294,19 @@ export function GitPanel({
           >
             <span className="gf-git-xy">{`${f.staged}${f.worktree}`}</span>
             <span className="gf-grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.path}</span>
+            {f.worktree !== ' ' && (
+              <button
+                className="gf-btn"
+                style={{ padding: '0 6px', fontSize: 11 }}
+                title="Stage this change"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void stagePath(f.path);
+                }}
+              >
+                Stage
+              </button>
+            )}
           </div>
         ))}
         {status.length === 0 && (

@@ -123,6 +123,18 @@ export function CodeEditor({
         ? err.message
         : String(err);
 
+  // A different project root must never reuse buffers from the old project.
+  useEffect(() => {
+    const ed = editorRef.current;
+    if (ed) ed.setModel(null);
+    modelsRef.current.forEach((m) => m.dispose());
+    modelsRef.current.clear();
+    savedRef.current.clear();
+    setTabs([]);
+    setActive(null);
+    setDiffMode(false);
+  }, [projectRoot]);
+
   // Create the editor once.
   useEffect(() => {
     setupWorkers();

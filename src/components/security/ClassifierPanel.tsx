@@ -8,7 +8,7 @@ import { invoke } from '../../lib/api';
 
 export function ClassifierPanel({ onToast }: { onToast: (t: string) => void }): React.ReactElement {
   const [cmd, setCmd] = useState('');
-  const [classification, setClassification] = useState('');
+  const [classification, setClassification] = useState<{ classification: string; reasons: string[] } | null>(null);
   const [source, setSource] = useState('USER');
   const [content, setContent] = useState('');
   const [wrapped, setWrapped] = useState('');
@@ -16,7 +16,9 @@ export function ClassifierPanel({ onToast }: { onToast: (t: string) => void }): 
   const classify = async () => {
     if (!cmd.trim()) return;
     try {
-      const r = await invoke<string>('sec_classify_command', { cmd: cmd.trim() });
+      const r = await invoke<{ classification: string; reasons: string[] }>('sec_classify_command', {
+        cmd: cmd.trim(),
+      });
       setClassification(r);
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
@@ -64,7 +66,8 @@ export function ClassifierPanel({ onToast }: { onToast: (t: string) => void }): 
       </div>
       {classification && (
         <p className="gf-muted" style={{ fontSize: 12 }}>
-          Verdict: <strong>{classification}</strong>
+          Verdict: <strong>{classification.classification}</strong>
+          {classification.reasons.length > 0 && <> — {classification.reasons.join('; ')}</>}
         </p>
       )}
       <hr className="gf-divider" />

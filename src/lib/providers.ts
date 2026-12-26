@@ -82,8 +82,8 @@ export interface RouterSuggestion {
 export const getProviders = (): Promise<ProviderSummary[]> =>
   invoke<ProviderSummary[]>('provider_list');
 
-export const anyConnected = (): Promise<{ connected: boolean }> =>
-  invoke<{ connected: boolean }>('providers_any_connected');
+export const anyConnected = (): Promise<boolean> =>
+  invoke<boolean>('providers_any_connected');
 
 export const handshakeProvider = (providerId: string): Promise<HandshakeReport> =>
   invoke<HandshakeReport>('provider_handshake', { provider_id: providerId });

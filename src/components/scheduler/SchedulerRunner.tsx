@@ -61,12 +61,15 @@ async function runOnce(task: DueTask, onToast: (t: string) => void): Promise<voi
 
   const result = await new Promise<{ status: string; finalText: string }>((resolve) => {
     let done = false;
+    let timer: number | null = null;
+    let cancelLoop: (() => void) | null = null;
     const finish = (status: string, finalText: string) => {
       if (done) return;
       done = true;
+      if (timer != null) window.clearTimeout(timer);
       resolve({ status, finalText });
     };
-    runToolLoop({
+    const handle = runToolLoop({
       providerId: task.provider_id,
       modelId: task.model_id,
       systemPrompt,
@@ -92,8 +95,17 @@ async function runOnce(task: DueTask, onToast: (t: string) => void): Promise<voi
         finish(status, text);
       },
     });
-    // Safety net: never let a headless run hang forever.
-    setTimeout(() => finish('error', 'Timed out after 20 minutes.'), 20 * 60 * 1000);
+    cancelLoop = handle.cancel;
+    // Safety net: never let a headless run hang forever. Cancelling the loop
+    // releases the streaming provider call too.
+    timer = window.setTimeout(() => {
+      try {
+        cancelLoop?.();
+      } catch {
+        /* best-effort */
+      }
+      finish('error', 'Timed out after 20 minutes.');
+    }, 20 * 60 * 1000);
   });
 
   const summary = result.finalText.trim().slice(0, 2000) || '(no output)';

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { invoke, isDesktop } from '../../lib/api';
+import { invoke, isDesktop, DesktopCapabilityRequired } from '../../lib/api';
 import './memory.css';
 
 // Phase 10 — ResearchPanel: web research engine UI.
@@ -118,7 +118,7 @@ export function ResearchPanel(): React.ReactElement {
       activeJob.current = id;
       setJobId(id);
     } catch (e) {
-      setError(`Desktop Capability Required — ${errText(e)}`);
+      setError(e instanceof DesktopCapabilityRequired ? 'Desktop Capability Required' : errText(e));
       setBusy(false);
     }
   }

@@ -13,7 +13,7 @@ import { SystemHub, type BubbleStyle } from './components/hubs/SystemHub';
 import { ProjectsPanel } from './components/projects/ProjectsPanel';
 import { ConferenceRoom } from './components/conference/ConferenceRoom';
 import { SchedulerRunner } from './components/scheduler/SchedulerRunner';
-import { CrashRecovery } from './components/diagnostics/CrashRecovery';
+import { CrashRecovery, type RecoveryDecision } from './components/diagnostics/CrashRecovery';
 import { invoke, isDesktop, DesktopCapabilityRequired } from './lib/api';
 
 // Six primary hubs. Former single-purpose views live as interior tabs inside
@@ -49,6 +49,35 @@ export default function App(): React.ReactElement {
   const [bubbleStyle, setBubbleStyle] = useState<BubbleStyle>('minimal');
   const { toasts, pushToast } = useToasts();
 
+  const handleRecovery = (d: RecoveryDecision): void => {
+    const outer = d.state as { state?: { section?: string } } | null;
+    const raw =
+      outer && typeof outer === 'object' && outer.state && typeof outer.state === 'object'
+        ? outer.state
+        : (d.state as { section?: string } | null);
+    if (d.action === 'resume') {
+      const section = raw?.section;
+      if (section && section in SECTION_TITLE) setSection(section as NavSection);
+      pushToast('Resumed the previous workspace');
+    } else if (d.action === 'rollback') {
+      if (!isDesktop()) {
+        pushToast('Rollback needs the desktop app');
+        return;
+      }
+      void invoke<Array<{ id: string }>>('run_recover')
+        .then(async (runs) => {
+          for (const r of runs ?? []) {
+            await invoke('run_cancel', { run_id: r.id }).catch(() => undefined);
+          }
+          setSection('builder');
+          pushToast(`Rolled back ${runs?.length ?? 0} interrupted run(s)`);
+        })
+        .catch(() => pushToast('Nothing to roll back'));
+    } else {
+      pushToast('Recovery snapshot discarded');
+    }
+  };
+
   const openSection = (s: NavSection): void => {
     setSettingsOpen(false);
     setSection(s);
@@ -56,11 +85,15 @@ export default function App(): React.ReactElement {
 
   useEffect(() => {
     if (!isDesktop()) return;
-    void invoke<{ connected: boolean }>('providers_any_connected')
-      .then((r) => setConnectionState(r.connected ? 'CONNECTED' : 'IDLE'))
-      .catch((err) => {
-        if (!(err instanceof DesktopCapabilityRequired)) setConnectionState('IDLE');
-      });
+    const refresh = () => {
+      void invoke<boolean>('providers_any_connected')
+        .then((connected) => setConnectionState(connected ? 'CONNECTED' : 'IDLE'))
+        .catch((err) => {
+          if (!(err instanceof DesktopCapabilityRequired)) setConnectionState('IDLE');
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 8000);
     // Restore saved theme; default stays light when nothing is stored.
     void invoke<string | null>('settings_get', { key: 'ui.theme' })
       .then((v) => {
@@ -72,6 +105,7 @@ export default function App(): React.ReactElement {
         if (v === 'classic' || v === 'minimal' || v === 'card') setBubbleStyle(v);
       })
       .catch(() => undefined);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -98,14 +132,10 @@ export default function App(): React.ReactElement {
       toasts={toasts}
       pushToast={pushToast}
       connectionState={connectionState}
+      onOpenSettings={() => setSettingsOpen(true)}
     >
       <SchedulerRunner onToast={pushToast} />
-      <CrashRecovery
-        onToast={pushToast}
-        onDecide={(d) => {
-          pushToast(`Recovery: ${d.action}`);
-        }}
-      />
+      <CrashRecovery onToast={pushToast} onDecide={handleRecovery} />
       {settingsOpen ? (
         <div className="gf-workspace">
           <div style={{ flex: 1 }} />
@@ -126,7 +156,7 @@ export default function App(): React.ReactElement {
       ) : section === 'conference' ? (
         <ConferenceRoom onToast={pushToast} />
       ) : section === 'projects' ? (
-        <ProjectsPanel onToast={pushToast} />
+        <ProjectsPanel onToast={pushToast} onNavigate={openSection} />
       ) : section === 'models-api' ? (
         <ModelsApiHub onToast={pushToast} />
       ) : section === 'settings-system' ? (

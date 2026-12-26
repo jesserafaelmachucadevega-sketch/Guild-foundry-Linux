@@ -4,6 +4,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 const SPEECH_KEY = 'media.speech_enabled';
 
 let currentAudio: HTMLAudioElement | null = null;
+let currentDone: (() => void) | null = null;
 
 export function stopSpeech() {
   if (currentAudio) {
@@ -11,6 +12,8 @@ export function stopSpeech() {
     currentAudio.src = '';
     currentAudio = null;
   }
+  currentDone?.();
+  currentDone = null;
 }
 
 /** Persisted mute/unmute for agent speech output. */
@@ -83,11 +86,21 @@ export async function speakText(text: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const audio = new Audio(convertFileSrc(path));
     currentAudio = audio;
+    currentDone = resolve;
     audio.onended = () => {
-      if (currentAudio === audio) currentAudio = null;
+      if (currentAudio === audio) {
+        currentAudio = null;
+        currentDone = null;
+      }
       resolve();
     };
-    audio.onerror = () => reject(new Error('audio playback failed'));
+    audio.onerror = () => {
+      if (currentAudio === audio) {
+        currentAudio = null;
+        currentDone = null;
+      }
+      reject(new Error('audio playback failed'));
+    };
     void audio.play().catch(reject);
   });
 }
@@ -96,26 +109,39 @@ export async function speakText(text: string): Promise<void> {
  * Record from the microphone until `stop()` is called, then transcribe.
  * Returns a controller: call `stop()` to finish and get the transcript text.
  */
-export async function startMicRecording(): Promise<{ stop: () => Promise<string> }> {
+export async function startMicRecording(): Promise<{
+  stop: () => Promise<string>;
+  cancel: () => void;
+}> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
   const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
   const chunks: Blob[] = [];
+  let cancelled = false;
   rec.ondataavailable = (e) => {
     if (e.data.size > 0) chunks.push(e.data);
   };
   const done = new Promise<string>((resolve, reject) => {
     rec.onstop = () => {
       stream.getTracks().forEach((t) => t.stop());
+      if (cancelled) {
+        resolve('');
+        return;
+      }
       const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
       void (async () => {
         try {
           if (!blob.size) throw new Error('empty recording — no audio captured');
           // Local-first: a configured Whisper model transcribes fully offline.
+          // If local fails for any reason, fall back to cloud STT.
           if (await localSttAvailable()) {
-            const pcm = await blobToPcm16k(blob);
-            resolve(await invoke<string>('media_transcribe_pcm', { data_b64: float32ToBase64(pcm) }));
-            return;
+            try {
+              const pcm = await blobToPcm16k(blob);
+              resolve(await invoke<string>('media_transcribe_pcm', { data_b64: float32ToBase64(pcm) }));
+              return;
+            } catch {
+              /* fall through to cloud transcription */
+            }
           }
           const base64 = await new Promise<string>((res, rej) => {
             const reader = new FileReader();
@@ -138,5 +164,19 @@ export async function startMicRecording(): Promise<{ stop: () => Promise<string>
     rec.onerror = () => reject(new Error('recording failed'));
   });
   rec.start();
-  return { stop: () => { rec.stop(); return done; } };
+  return {
+    stop: () => {
+      if (rec.state !== 'inactive') rec.stop();
+      return done;
+    },
+    cancel: () => {
+      cancelled = true;
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+      } catch {
+        /* already inactive */
+      }
+      stream.getTracks().forEach((t) => t.stop());
+    },
+  };
 }

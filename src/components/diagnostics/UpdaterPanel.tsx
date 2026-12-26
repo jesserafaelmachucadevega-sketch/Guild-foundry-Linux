@@ -3,9 +3,9 @@
 // install-with-explicit-confirm.
 //
 // Spec section 71: never silently install. The backend's download step only
-// stages the artifact; the final install here requires a typed confirmation,
-// and even then the native install step is NOT VERIFIED (no signed feed in
-// this build) — the UI says so plainly instead of pretending.
+// stages the artifact; the final install requires a typed confirmation, which
+// calls `updater_install_staged` (apt via pkexec for .deb, in-place replace
+// for a packaged AppImage). Every outcome is reported explicitly.
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { invoke, isDesktop, DesktopCapabilityRequired } from '../../lib/api';
@@ -30,7 +30,7 @@ interface DownloadResult {
   note: string;
 }
 
-type Phase = 'idle' | 'checking' | 'result' | 'downloading' | 'staged' | 'confirm-install';
+type Phase = 'idle' | 'checking' | 'result' | 'downloading' | 'staged' | 'confirm-install' | 'installed';
 
 interface Props {
   onToast?: (text: string) => void;
@@ -45,6 +45,8 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
   const [repoSaved, setRepoSaved] = useState('');
   const [online, setOnline] = useState<boolean | null>(null);
   const [confirmText, setConfirmText] = useState('');
+  const [installResult, setInstallResult] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
   const [error, setError] = useState('');
 
   const loadContext = useCallback(async (): Promise<void> => {
@@ -141,12 +143,29 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
     }
   };
 
-  const confirmInstall = (): void => {
-    if (confirmText.trim().toUpperCase() !== 'INSTALL') return;
-    // The native install step is NOT wired in this build (no signed feed,
-    // no updater plugin). Say so plainly; never pretend to install.
-    setPhase('confirm-install');
+  const confirmInstall = async (): Promise<void> => {
+    if (confirmText.trim().toUpperCase() !== 'INSTALL' || !staged) return;
+    setInstalling(true);
     setError('');
+    setInstallResult(null);
+    try {
+      const msg = await invoke<string>('updater_install_staged', {
+        path: staged.downloaded_to,
+        confirmed: true,
+      });
+      setInstallResult(msg);
+      setPhase('installed');
+      onToast?.('Update install command completed');
+    } catch (err) {
+      setError(
+        err instanceof DesktopCapabilityRequired
+          ? 'Desktop Capability Required'
+          : `Install failed: ${String(err)}`,
+      );
+      setPhase('staged');
+    } finally {
+      setInstalling(false);
+    }
   };
 
   const renderCheckResult = (): React.ReactElement | null => {
@@ -277,7 +296,7 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
           {phase === 'downloading' && <p className="gf-muted">Downloading update…</p>}
           {renderCheckResult()}
 
-          {staged && (phase === 'staged' || phase === 'confirm-install') && (
+          {staged && (phase === 'staged' || phase === 'confirm-install' || phase === 'installed') && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <hr className="gf-divider" />
               <div className="gf-diag-row">
@@ -324,21 +343,18 @@ export function UpdaterPanel({ onToast }: Props): React.ReactElement {
                     />
                     <button
                       className="gf-btn danger"
-                      disabled={confirmText.trim().toUpperCase() !== 'INSTALL'}
-                      onClick={confirmInstall}
+                      disabled={confirmText.trim().toUpperCase() !== 'INSTALL' || installing}
+                      onClick={() => void confirmInstall()}
                     >
-                      Install update
+                      {installing ? 'Installing…' : 'Install update'}
                     </button>
                   </div>
                 </>
               )}
 
-              {phase === 'confirm-install' && (
-                <p className="gf-offline-note" role="status">
-                  Install is not wired in this build: the native install step
-                  needs a signed update feed and has never been verified
-                  end-to-end. The staged package above is ready for manual
-                  review at the path shown — nothing was executed.
+              {phase === 'installed' && installResult && (
+                <p className="gf-info-note" role="status">
+                  {installResult}
                 </p>
               )}
             </div>

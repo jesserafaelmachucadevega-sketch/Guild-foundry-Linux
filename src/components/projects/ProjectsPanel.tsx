@@ -9,34 +9,44 @@ import { CodeEditor, type AgentHighlight } from './CodeEditor';
 import { Terminal } from './Terminal';
 import { GitPanel } from './GitPanel';
 import { CheckpointPanel } from './CheckpointPanel';
+import type { NavSection } from '../AppShell';
 import { AgentHarness } from '../agent/AgentHarness';
 import './projects.css';
 
 export function ProjectsPanel({
   onToast,
+  onNavigate,
 }: {
   onToast: (t: string) => void;
+  onNavigate: (s: NavSection) => void;
 }): React.ReactElement {
   const [projectRoot, setProjectRoot] = useState<string>('');
   const [rootInput, setRootInput] = useState<string>('');
+  const [rootError, setRootError] = useState<string>('');
+  const [loadingRoot, setLoadingRoot] = useState(true);
   const [openRequest, setOpenRequest] = useState<{ rel: string; nonce: number } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [agentHighlight, setAgentHighlight] = useState<AgentHighlight | null>(null);
   const [showCodingAgent, setShowCodingAgent] = useState(true);
 
   const loadDefaultRoot = async () => {
+    setLoadingRoot(true);
     try {
       const r = await invoke<string>('ws_project_root', { root: null });
       setProjectRoot(r);
       setRootInput(r);
+      setRootError('');
     } catch (err) {
-      onToast(
+      const msg =
         err instanceof DesktopCapabilityRequired
-          ? 'Desktop Capability Required'
+          ? 'Desktop Capability Required — open this workspace in the native app.'
           : err instanceof Error
             ? err.message
-            : String(err),
-      );
+            : String(err);
+      setRootError(msg);
+      onToast(msg);
+    } finally {
+      setLoadingRoot(false);
     }
   };
 
@@ -52,10 +62,12 @@ export function ProjectsPanel({
       });
       setProjectRoot(r);
       setRootInput(r);
+      setRootError('');
       setOpenRequest(null);
       setSelected(null);
       onToast('Project root set');
     } catch (err) {
+      setRootError(err instanceof Error ? err.message : String(err));
       onToast(err instanceof Error ? err.message : String(err));
     }
   };
@@ -71,11 +83,35 @@ export function ProjectsPanel({
   if (!projectRoot) {
     return (
       <div className="gf-workspace">
-        <div className="gf-pane" style={{ flex: 1, padding: 16 }}>
+        <div className="gf-pane" style={{ flex: 1, padding: 16, gap: 10 }}>
           <div className="gf-pane-header">
             <span>Projects</span>
           </div>
-          <p className="gf-muted">Resolving project workspace…</p>
+          {loadingRoot ? (
+            <p className="gf-muted">Resolving project workspace…</p>
+          ) : (
+            <>
+              {rootError && <div className="gf-offline-note">{rootError}</div>}
+              <div className="gf-row" style={{ gap: 8 }}>
+                <span className="gf-label">Project root</span>
+                <input
+                  className="gf-input gf-grow"
+                  value={rootInput}
+                  placeholder="/absolute/path/to/project"
+                  onChange={(e) => setRootInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void applyRoot();
+                  }}
+                />
+                <button className="gf-btn" onClick={() => void applyRoot()}>
+                  Set
+                </button>
+                <button className="gf-btn" onClick={() => void loadDefaultRoot()}>
+                  Retry
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
@@ -142,7 +178,7 @@ export function ProjectsPanel({
         </div>
         {showCodingAgent && (
           <div className="gf-projects-col" style={{ width: 400, minWidth: 320 }}>
-            <AgentHarness variant="projects" onToast={onToast} onNavigate={() => {}} />
+            <AgentHarness variant="projects" onToast={onToast} onNavigate={onNavigate} />
           </div>
         )}
         <div className="gf-projects-col" style={{ width: 380, minWidth: 300 }}>

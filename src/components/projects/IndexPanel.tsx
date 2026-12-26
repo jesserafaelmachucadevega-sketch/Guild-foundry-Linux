@@ -4,13 +4,19 @@
 // uncalled `index_rebuild`, `index_search`, `index_watch_start`,
 // `index_watch_stop` backend commands.
 
-import React, { useState } from 'react';
-import { invoke } from '../../lib/api';
+import React, { useEffect, useState } from 'react';
+import { invoke, isDesktop } from '../../lib/api';
 
 interface IndexHit {
   path: string;
   kind: string;
   snippet?: string;
+}
+
+interface ExternalChange {
+  path: string;
+  kind: string;
+  at: number;
 }
 
 export function IndexPanel({
@@ -24,6 +30,31 @@ export function IndexPanel({
   const [hits, setHits] = useState<IndexHit[]>([]);
   const [watching, setWatching] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [changes, setChanges] = useState<ExternalChange[]>([]);
+
+  useEffect(() => {
+    if (!isDesktop()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const u = await listen<{ path: string; kind: string }>('index://changed', (e) => {
+          setChanges((prev) =>
+            [{ path: e.payload.path, kind: e.payload.kind, at: Date.now() }, ...prev].slice(0, 25),
+          );
+        });
+        if (cancelled) u();
+        else unlisten = u;
+      } catch {
+        /* browser preview */
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const rebuild = async () => {
     setBusy(true);
@@ -95,6 +126,28 @@ export function IndexPanel({
           Search
         </button>
       </div>
+      {changes.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <div className="gf-row" style={{ justifyContent: 'space-between' }}>
+            <span className="gf-label" style={{ margin: 0 }}>
+              External changes ({changes.length})
+            </span>
+            <button className="gf-icon-btn" onClick={() => setChanges([])}>
+              Clear
+            </button>
+          </div>
+          <div style={{ maxHeight: 110, overflowY: 'auto' }}>
+            {changes.map((c, i) => (
+              <div key={`${c.path}-${c.at}-${i}`} style={{ fontSize: 11 }}>
+                <span className="gf-badge idle">{c.kind}</span> {c.path}
+              </div>
+            ))}
+          </div>
+          <p className="gf-muted" style={{ fontSize: 11, margin: '4px 0 0' }}>
+            Changed by another program while the watcher runs — review before rebuilding the index.
+          </p>
+        </div>
+      )}
       {hits.length > 0 && (
         <div style={{ marginTop: 6, maxHeight: 160, overflowY: 'auto' }}>
           {hits.slice(0, 50).map((h, i) => (

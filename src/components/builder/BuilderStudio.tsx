@@ -11,6 +11,7 @@ import TaskGraph from './TaskGraph';
 import ApprovalGate from './ApprovalGate';
 import RunHistory from './RunHistory';
 import RequirementsPanel from './RequirementsPanel';
+import { saveRecoveryPoint } from '../diagnostics/CrashRecovery';
 import './builder.css';
 import {
   BUILDER_STATES,
@@ -110,6 +111,9 @@ export default function BuilderStudio() {
       setRunning(true);
       stopRef.current = false;
       setError('');
+      void saveRecoveryPoint({ section: 'builder', runId, goal: runGoal, mode: runMode }).catch(
+        () => undefined,
+      );
       logLine(`starting orchestration loop (mode ${runMode})`, 'gold');
       try {
         await runAgentLoop({
@@ -135,11 +139,19 @@ export default function BuilderStudio() {
       } finally {
         runningRef.current = false;
         setRunning(false);
+        void invoke('crash_state_clear').catch(() => undefined);
         void refreshRun(runId);
         setHistoryTick((t) => t + 1);
       }
     },
     [providerId, modelId, prompts, logLine, refreshRun, projectRoot],
+  );
+
+  useEffect(
+    () => () => {
+      stopRef.current = true;
+    },
+    [],
   );
 
   const startRun = async () => {
@@ -213,7 +225,7 @@ export default function BuilderStudio() {
 
   return (
     <div className="bld-wrap">
-      <ApprovalGate />
+      <ApprovalGate runId={run?.id} />
       <div className="bld-grid">
         <div>
           <div className="bld-panel">

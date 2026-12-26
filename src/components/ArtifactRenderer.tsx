@@ -147,10 +147,14 @@ export function ArtifactRenderer({ artifact, onSubmit }: { artifact: Artifact; o
   }
 
   if (artifact.kind === 'checklist') {
+    const items = artifact.items ?? [];
+    const summary = items
+      .map((item, i) => `${checked[i] ? '[x]' : '[ ]'} ${item.label}`)
+      .join('\n');
     return (
       <div style={{ marginTop: 8, border: '1px solid var(--gf-border)', padding: 8 }}>
         <div className="gf-label">{artifact.title}</div>
-        {(artifact.items ?? []).map((item, i) => (
+        {items.map((item, i) => (
           <label key={i} className="gf-row" style={{ marginTop: 4, cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -164,6 +168,15 @@ export function ArtifactRenderer({ artifact, onSubmit }: { artifact: Artifact; o
             <span>{item.label}</span>
           </label>
         ))}
+        {onSubmit && (
+          <button
+            className="gf-btn primary"
+            style={{ marginTop: 8 }}
+            onClick={() => onSubmit({ value: summary })}
+          >
+            Submit checklist
+          </button>
+        )}
       </div>
     );
   }
@@ -182,6 +195,15 @@ export function ArtifactRenderer({ artifact, onSubmit }: { artifact: Artifact; o
         onChange={(e) => setSlider(Number(e.target.value))}
         style={{ width: '100%' }}
       />
+      {onSubmit && (
+        <button
+          className="gf-btn primary"
+          style={{ marginTop: 8 }}
+          onClick={() => onSubmit({ value: String(slider) })}
+        >
+          Submit value
+        </button>
+      )}
     </div>
   );
 }

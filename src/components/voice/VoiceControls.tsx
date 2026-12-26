@@ -17,11 +17,20 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
   const [speechOn, setSpeechOn] = useState(false);
   const [recording, setRecording] = useState(false);
   const [working, setWorking] = useState(false);
-  const recRef = useRef<{ stop: () => Promise<string> } | null>(null);
+  const recRef = useRef<{ stop: () => Promise<string>; cancel: () => void } | null>(null);
 
   useEffect(() => {
-    void getSpeechEnabled().then(setSpeechOn);
-    return () => stopSpeech();
+    let cancelled = false;
+    void getSpeechEnabled().then((on) => {
+      if (!cancelled) setSpeechOn(on);
+    });
+    return () => {
+      cancelled = true;
+      stopSpeech();
+      const rec = recRef.current;
+      recRef.current = null;
+      rec?.cancel();
+    };
   }, []);
 
   const toggleSpeech = async () => {
@@ -42,13 +51,13 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       setWorking(true);
       try {
         const text = await rec.stop();
-        recRef.current = null;
-        setRecording(false);
         if (text.trim()) onTranscript(text.trim());
         else onToast('Did not catch that — try again');
       } catch (e) {
         onToast(`Mic failed: ${e instanceof Error ? e.message : String(e)}`);
       } finally {
+        recRef.current = null;
+        setRecording(false);
         setWorking(false);
       }
       return;
@@ -57,6 +66,8 @@ export function VoiceControls({ onTranscript, onToast, disabled }: Props) {
       recRef.current = await startMicRecording();
       setRecording(true);
     } catch {
+      recRef.current = null;
+      setRecording(false);
       onToast('Microphone unavailable — check browser permission');
     }
   };

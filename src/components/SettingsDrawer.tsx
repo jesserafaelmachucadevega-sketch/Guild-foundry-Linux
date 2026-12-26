@@ -13,14 +13,12 @@ const PROMPT_FIELDS = [
   { id: 'conference-2', label: 'Conference Model 2' },
   { id: 'conference-3', label: 'Conference Model 3' },
   { id: 'conference-4', label: 'Conference Model 4' },
-  { id: 'supervisor', label: 'Supervisor' },
-  { id: 'architect', label: 'Architect' },
-  { id: 'frontend', label: 'Frontend Engineer' },
-  { id: 'backend', label: 'Backend Engineer' },
-  { id: 'qa', label: 'QA Engineer' },
-  { id: 'security', label: 'Security Reviewer' },
-  { id: 'synthesizer', label: 'Synthesizer' },
-  { id: 'researcher', label: 'Researcher' },
+  { id: 'agent.supervisor', label: 'Supervisor' },
+  { id: 'agent.architect', label: 'Architect' },
+  { id: 'agent.frontend', label: 'Frontend Engineer' },
+  { id: 'agent.backend', label: 'Backend Engineer' },
+  { id: 'agent.qa', label: 'QA Engineer' },
+  { id: 'agent.security', label: 'Security Reviewer' },
 ];
 
 export type ThemeMode = 'light' | 'dark';

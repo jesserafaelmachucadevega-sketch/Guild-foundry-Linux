@@ -37,6 +37,7 @@ interface Props {
   toasts: ToastMsg[];
   pushToast: (text: string) => void;
   connectionState: string;
+  onOpenSettings: () => void;
   children: React.ReactNode;
 }
 
@@ -56,7 +57,7 @@ const PALETTE_COMMANDS: { label: string; target: NavSection }[] = [
 ];
 
 export function AppShell(props: Props): React.ReactElement {
-  const { section, onSection, viewMode, onViewMode, connectionState } = props;
+  const { section, onSection, viewMode, onViewMode, connectionState, onOpenSettings } = props;
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const switchView = useCallback(
@@ -111,6 +112,13 @@ export function AppShell(props: Props): React.ReactElement {
             </span>
           </div>
           <div className="gf-row">
+            <button
+              className="gf-icon-btn"
+              title="System prompts and settings"
+              onClick={onOpenSettings}
+            >
+              Settings
+            </button>
             <button
               className="gf-icon-btn"
               title="Command palette"
