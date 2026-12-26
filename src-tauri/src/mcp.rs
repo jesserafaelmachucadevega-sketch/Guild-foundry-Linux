@@ -70,7 +70,7 @@ const SSE_IDLE_DEADLINE: Duration = Duration::from_secs(120);
 /// stops sending cursors cannot loop forever.
 const MAX_TOOL_PAGES: usize = 50;
 
-const PERM_DOMAINS: [&str; 11] = [
+const PERM_DOMAINS: [&str; 13] = [
     "filesystem",
     "network",
     "shell",
@@ -82,6 +82,8 @@ const PERM_DOMAINS: [&str; 11] = [
     "telephony",
     "media",
     "interaction",
+    "desktop",
+    "sandbox",
 ];
 const PERM_LEVELS: [&str; 5] = [
     "always_allow",
@@ -954,8 +956,9 @@ impl McpClient {
                     }
                 }
                 None => {
-                    self.legacy_sse = None;
-                    self.legacy_endpoint = None;
+                    // The mutable borrow of `self.legacy_sse` is still active
+                    // here; this client is short-lived, so just report the
+                    // closed stream instead of resetting the field in place.
                     return Err("MCP SSE stream closed without a response".to_string());
                 }
             }
