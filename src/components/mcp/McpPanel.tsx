@@ -7,13 +7,16 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { invoke, isDesktop, DesktopCapabilityRequired, copyToClipboard } from '../../lib/api';
 import { PermissionCenter } from './PermissionCenter';
 import type {
+  ComposioSetup,
   McpAuthType,
   McpCallResult,
+  McpConfigInfo,
   McpServerInput,
   McpServerView,
   McpTestResult,
   McpToolInfo,
   McpTransport,
+  OAuthCallbackResult,
 } from './types';
 import './mcp.css';
 
@@ -61,6 +64,8 @@ interface RegistryServerCard {
   args: string[];
   repository: string;
 }
+
+const COMPOSIO_URL = 'https://connect.composio.dev/mcp';
 
 const REMOTE_PRESETS: Array<{ name: string; url: string; auth: McpAuthType }> = [
   { name: 'GitHub (Official)', url: 'https://api.githubcopilot.com/mcp/', auth: 'bearer' },
@@ -162,7 +167,16 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
   const [callArgs, setCallArgs] = useState<Record<string, string>>({});
   const [calling, setCalling] = useState<Record<string, boolean>>({});
   const [callResults, setCallResults] = useState<Record<string, McpCallResult>>({});
-  const [oauth, setOauth] = useState<{ serverId: string; authUrl: string; state: string; code: string } | null>(null);
+  const [oauth, setOauth] = useState<{
+    serverId: string;
+    authUrl: string;
+    state: string;
+    code: string;
+    waiting?: boolean;
+    waitError?: string;
+  } | null>(null);
+  const [configInfo, setConfigInfo] = useState<McpConfigInfo | null>(null);
+  const [composioBusy, setComposioBusy] = useState(false);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!isDesktop()) {
@@ -172,6 +186,9 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
     try {
       const list = await invoke<McpServerView[]>('mcp_server_list');
       setServers(list ?? []);
+      void invoke<McpConfigInfo>('mcp_config_info')
+        .then(setConfigInfo)
+        .catch(() => undefined);
     } catch (e) {
       onToast(errText(e));
     } finally {
@@ -187,8 +204,12 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
     if (!formOpen && !oauth) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (oauth) setOauth(null);
-        else setFormOpen(false);
+        if (oauth) {
+          void invoke('mcp_oauth_cancel', { state: oauth.state }).catch(() => undefined);
+          setOauth(null);
+        } else {
+          setFormOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -393,15 +414,60 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
     }
   };
 
+  const openAuthUrl = async (url: string): Promise<void> => {
+    try {
+      await invoke('open_external_url', { url });
+    } catch (e) {
+      onToast(`Browser launch failed (${errText(e)}). Copy the URL below and open it manually.`);
+    }
+  };
+
+  const waitForBrowserAuth = async (state: string, label: string): Promise<void> => {
+    try {
+      const res = await invoke<OAuthCallbackResult>('mcp_oauth_wait', {
+        state,
+        timeout_ms: 300000,
+      });
+      setOauth((o) => (o && o.state === state ? null : o));
+      if (res.ok) onToast(`${label}: authenticated`);
+      await refresh();
+    } catch (e) {
+      setOauth((o) =>
+        o && o.state === state
+          ? { ...o, waiting: false, waitError: errText(e) }
+          : o,
+      );
+    }
+  };
+
+  const beginOAuth = async (serverId: string, label: string): Promise<void> => {
+    const res = await invoke<{ auth_url: string; state: string }>('mcp_oauth_start', {
+      server_id: serverId,
+    });
+    setOauth({
+      serverId,
+      authUrl: res.auth_url,
+      state: res.state,
+      code: '',
+      waiting: true,
+    });
+    await openAuthUrl(res.auth_url);
+    void waitForBrowserAuth(res.state, label);
+  };
+
   const startOAuth = async (v: McpServerView): Promise<void> => {
     try {
-      const res = await invoke<{ auth_url: string; state: string }>('mcp_oauth_start', {
-        server_id: v.id,
-      });
-      setOauth({ serverId: v.id, authUrl: res.auth_url, state: res.state, code: '' });
+      await beginOAuth(v.id, v.name);
     } catch (e) {
       onToast(errText(e));
     }
+  };
+
+  const cancelOAuth = (): void => {
+    if (oauth?.state) {
+      void invoke('mcp_oauth_cancel', { state: oauth.state }).catch(() => undefined);
+    }
+    setOauth(null);
   };
 
   const completeOAuth = async (): Promise<void> => {
@@ -409,13 +475,45 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
       onToast('Paste the authorization code first');
       return;
     }
+    const state = oauth.state;
     try {
-      await invoke('mcp_oauth_callback', { state: oauth.state, code: oauth.code.trim() });
+      await invoke('mcp_oauth_callback', { state, code: oauth.code.trim() });
+      void invoke('mcp_oauth_cancel', { state }).catch(() => undefined);
       setOauth(null);
       onToast('Authenticated');
       await refresh();
     } catch (e) {
       onToast(errText(e));
+    }
+  };
+
+  const connectComposio = async (): Promise<void> => {
+    setComposioBusy(true);
+    try {
+      const setup = await invoke<ComposioSetup>('mcp_composio_setup');
+      await refresh();
+      if (setup.already_connected) {
+        onToast(setup.message);
+        return;
+      }
+      if (setup.auth_url && setup.state) {
+        setOauth({
+          serverId: setup.server_id,
+          authUrl: setup.auth_url,
+          state: setup.state,
+          code: '',
+          waiting: true,
+        });
+        await openAuthUrl(setup.auth_url);
+        void waitForBrowserAuth(setup.state, setup.name);
+      } else {
+        onToast(setup.message);
+      }
+    } catch (e) {
+      onToast(errText(e));
+      await refresh();
+    } finally {
+      setComposioBusy(false);
     }
   };
 
@@ -449,6 +547,10 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
     }
     return <span className="mcp-badge">No auth</span>;
   };
+
+  const composioServer = servers.find(
+    (s) => s.id === 'composio-connect' || s.url === COMPOSIO_URL,
+  );
 
   return (
     <div className="mcp-panel">
@@ -563,6 +665,40 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
             Local and remote servers over Streamable HTTP or legacy HTTP+SSE. Tools are
             normalized into the registry; each server enforces its own permission boundary.
           </p>
+          {configInfo && (
+            <p className="mcp-muted mcp-small">
+              Config file: <code>{configInfo.path}</code> (plain JSON, user-only permissions;
+              credentials stay in the OS keyring).
+            </p>
+          )}
+
+          {!composioServer && !loading && (
+            <div className="mcp-server-card">
+              <div className="mcp-server-head">
+                <div>
+                  <span className="mcp-server-name">Composio Connect</span>{' '}
+                  <span className="mcp-badge">Built-in</span>{' '}
+                  <span className="mcp-badge">OAuth</span>
+                </div>
+                <div className="mcp-muted mcp-small mcp-mono">{COMPOSIO_URL}</div>
+              </div>
+              <p className="mcp-muted mcp-small">
+                One-click remote MCP server for GitHub, Notion, Slack and other apps through
+                Composio. Adds the server and opens the real browser OAuth flow — it is only
+                marked connected after you approve access.
+              </p>
+              <div className="mcp-btn-row">
+                <button
+                  type="button"
+                  className="gf-btn primary"
+                  disabled={composioBusy}
+                  onClick={() => void connectComposio()}
+                >
+                  {composioBusy ? 'Preparing…' : 'Connect Composio'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {loading && <p className="mcp-muted">Loading&hellip;</p>}
           {!loading && servers.length === 0 && (
@@ -819,7 +955,10 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       />
                     </label>
                     <label className="mcp-field">
-                      <span>Environment variables (KEY=VALUE per line, optional)</span>
+                      <span>
+                        Environment variables (KEY=VALUE per line, optional — TOKEN/KEY/SECRET/PASSWORD
+                        values go to the OS keyring; leave a saved secret blank to keep it)
+                      </span>
                       <textarea
                         className="gf-textarea mcp-mono mcp-small"
                         rows={3}
@@ -840,7 +979,10 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                       />
                     </label>
                     <label className="mcp-field">
-                      <span>Custom headers (KEY=VALUE per line, optional — stored in the app database; prefer the bearer field for secrets)</span>
+                      <span>
+                        Custom headers (KEY=VALUE per line, optional — secret-looking headers go to
+                        the OS keyring, never the JSON config)
+                      </span>
                       <textarea
                         className="gf-textarea mcp-mono mcp-small"
                         rows={3}
@@ -932,15 +1074,29 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
           )}
 
           {oauth && (
-            <div className="mcp-modal-backdrop" onClick={() => setOauth(null)}>
+            <div className="mcp-modal-backdrop" onClick={() => cancelOAuth()}>
               <div className="mcp-modal" onClick={(e) => e.stopPropagation()}>
                 <h3 className="mcp-subtitle">Authenticate with OAuth</h3>
                 <p className="mcp-muted mcp-small">
-                  Open this URL in your browser, approve access, then paste the
-                  authorization code below.
+                  {oauth.waiting
+                    ? 'Waiting for you to approve access in your browser… You can also paste the authorization code below if the browser cannot redirect back.'
+                    : 'Open this URL in your browser, approve access, then paste the authorization code below if needed.'}
                 </p>
+                {oauth.waiting && (
+                  <p className="mcp-muted mcp-small">Browser sign-in in progress…</p>
+                )}
+                {oauth.waitError && (
+                  <p className="mcp-err-text mcp-small">{oauth.waitError}</p>
+                )}
                 <textarea className="gf-textarea mcp-mono mcp-small" readOnly rows={4} value={oauth.authUrl} />
                 <div className="mcp-btn-row">
+                  <button
+                    type="button"
+                    className="gf-btn primary"
+                    onClick={() => void openAuthUrl(oauth.authUrl)}
+                  >
+                    Open in Browser
+                  </button>
                   <button
                     type="button"
                     className="gf-btn"
@@ -955,7 +1111,7 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                   </button>
                 </div>
                 <label className="mcp-field">
-                  <span>Authorization code</span>
+                  <span>Authorization code (manual fallback)</span>
                   <input
                     className="gf-input mcp-mono"
                     value={oauth.code}
@@ -966,7 +1122,7 @@ export function McpPanel({ onToast }: Props): React.ReactElement {
                   <button type="button" className="gf-btn primary" onClick={() => void completeOAuth()}>
                     Complete
                   </button>
-                  <button type="button" className="gf-btn" onClick={() => setOauth(null)}>
+                  <button type="button" className="gf-btn" onClick={() => cancelOAuth()}>
                     Cancel
                   </button>
                 </div>

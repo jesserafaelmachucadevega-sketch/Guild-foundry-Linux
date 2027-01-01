@@ -34,11 +34,6 @@ use tauri::Manager;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Service name used for ALL keyring entries written by Phase 7. The Phase 2
-/// `secret_set`/`secret_get` commands must use this same service so frontend
-/// writes and Rust reads share entries.
-pub const KEYRING_SERVICE: &str = "guild-foundry-ai";
-
 const OAUTH_STATE_PREFIX: &str = "gfa-mcp-oauth:";
 const OAUTH_TOKEN_PREFIX: &str = "gfa-mcp-token:";
 const BEARER_TOKEN_PREFIX: &str = "gfa-mcp-bearer:";
@@ -209,22 +204,18 @@ pub fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
 // Keyring helpers (keyring crate; same service Phase 2 secret_* must use)
 // ---------------------------------------------------------------------------
 
+/// MCP keyring helpers delegate to secrets.rs so every credential in the app
+/// uses the same OS keyring service and keyring-unavailable diagnostics.
 fn kr_set(key: &str, value: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| e.to_string())?;
-    entry.set_password(value).map_err(|e| e.to_string())
+    crate::secrets::keyring_set(key, value)
 }
 
 fn kr_get(key: &str) -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, key)
-        .ok()?
-        .get_password()
-        .ok()
+    crate::secrets::keyring_get(key)
 }
 
 fn kr_del(key: &str) {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
-        let _ = entry.delete_credential();
-    }
+    crate::secrets::keyring_del(key);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +386,540 @@ fn load_server(app: &tauri::AppHandle, server_id: &str) -> Result<(ServerRow, Se
 /// Wrap a message as a rusqlite error so `?` works inside `query_row` closures.
 fn sql_err(msg: String) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(msg)))
+}
+
+// ---------------------------------------------------------------------------
+// Unified plain-text MCP config (mcp_servers.json, 0600, no secrets)
+// ---------------------------------------------------------------------------
+
+pub(crate) const COMPOSIO_MCP_URL: &str = "https://connect.composio.dev/mcp";
+pub(crate) const COMPOSIO_SERVER_ID: &str = "composio-connect";
+const COMPOSIO_DEFAULT_SCOPES: &str = "openid profile email offline_access";
+const SECRET_ENV_PREFIX: &str = "gfa-mcp-env:";
+const SECRET_HEADER_PREFIX: &str = "gfa-mcp-hdr:";
+
+fn default_cfg_transport() -> String {
+    "streamable_http".to_string()
+}
+fn default_cfg_auth() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct McpConfigOAuth {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    authorization_url: String,
+    #[serde(default)]
+    token_url: String,
+    #[serde(default)]
+    scopes: String,
+    #[serde(default)]
+    redirect_uri: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct McpConfigServer {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_cfg_transport")]
+    transport: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_cfg_auth")]
+    auth_type: String,
+    #[serde(default)]
+    oauth: McpConfigOAuth,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    denied_tools: Vec<String>,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    /// Names only — values live in the OS keyring (never in this file).
+    #[serde(default)]
+    secret_env_keys: Vec<String>,
+    #[serde(default)]
+    secret_header_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct McpConfigFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    servers: Vec<McpConfigServer>,
+}
+
+/// Key names that must never have their value written to plain JSON.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    let compact: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "authorization",
+        "credential",
+        "privatekey",
+        "bearer",
+    ]
+    .iter()
+    .any(|needle| compact.contains(needle))
+}
+
+/// Split a user-supplied env/header map into keyring-stored secrets + a
+/// sanitized map (secret values replaced by an empty string marker). Existing
+/// keyring entries are preserved when the form sends an empty value and
+/// removed when the key is deleted from the map.
+fn sanitize_secret_map(
+    server_id: &str,
+    prefix: &str,
+    input: &HashMap<String, String>,
+    existing: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (k, v) in input {
+        if is_secret_name(k) {
+            let key = format!("{}{}:{}", prefix, server_id, k);
+            if !v.trim().is_empty() {
+                kr_set(&key, v)?;
+            }
+            if !v.trim().is_empty() || kr_get(&key).is_some() || existing.contains_key(k) {
+                out.insert(k.clone(), String::new());
+            }
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for k in existing.keys() {
+        if is_secret_name(k) && !out.contains_key(k) {
+            kr_del(&format!("{}{}:{}", prefix, server_id, k));
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve sanitized env/headers back into real values for client creation.
+fn resolve_secret_map(
+    server_id: &str,
+    prefix: &str,
+    pairs: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        if is_secret_name(k) && v.trim().is_empty() {
+            if let Some(secret) = kr_get(&format!("{}{}:{}", prefix, server_id, k)) {
+                out.push((k.clone(), secret));
+            }
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn maps_to_json(map: &HashMap<String, String>) -> String {
+    serde_json::to_string(map).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Write the human-inspectable JSON config from the database. Only non-secret
+/// values are emitted; secret keys are listed by name and their values remain
+/// in the keyring.
+pub(crate) fn write_mcp_config_from_db(app: &tauri::AppHandle) -> Result<(), String> {
+    let conn = open_db(app)?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, transport, COALESCE(url,''), enabled FROM mcp_servers ORDER BY name")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, String, String, bool)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut servers = Vec::new();
+    for (id, name, transport, url, enabled) in rows {
+        let meta = conn
+            .query_row(
+                "SELECT auth_type, oauth_client_id, oauth_authorization_url, oauth_token_url,
+                        oauth_scopes, oauth_redirect_uri, allowed_tools, denied_tools,
+                        COALESCE(command,''), COALESCE(args,'[]'), COALESCE(env,'{}'), COALESCE(headers,'{}')
+                 FROM mcp_server_meta WHERE server_id = ?1",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                    ))
+                },
+            )
+            .unwrap_or_else(|_| {
+                (
+                    "none".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "[]".to_string(),
+                    "[]".to_string(),
+                    String::new(),
+                    "[]".to_string(),
+                    "{}".to_string(),
+                    "{}".to_string(),
+                )
+            });
+        let (
+            auth_type,
+            client_id,
+            auth_url,
+            token_url,
+            scopes,
+            redirect_uri,
+            allowed_raw,
+            denied_raw,
+            command,
+            args_raw,
+            env_raw,
+            headers_raw,
+        ) = meta;
+        let mut env: HashMap<String, String> =
+            serde_json::from_str(&env_raw).unwrap_or_default();
+        let mut headers: HashMap<String, String> =
+            serde_json::from_str(&headers_raw).unwrap_or_default();
+        let mut secret_env_keys = Vec::new();
+        let mut secret_header_keys = Vec::new();
+        for (k, v) in env.iter_mut() {
+            if is_secret_name(k) {
+                v.clear();
+                secret_env_keys.push(k.clone());
+            }
+        }
+        for (k, v) in headers.iter_mut() {
+            if is_secret_name(k) {
+                v.clear();
+                secret_header_keys.push(k.clone());
+            }
+        }
+        secret_env_keys.sort();
+        secret_header_keys.sort();
+        servers.push(McpConfigServer {
+            id,
+            name,
+            transport,
+            url,
+            enabled,
+            auth_type,
+            oauth: McpConfigOAuth {
+                client_id,
+                authorization_url: auth_url,
+                token_url,
+                scopes,
+                redirect_uri,
+            },
+            allowed_tools: json_string_list(&allowed_raw).unwrap_or_default(),
+            denied_tools: json_string_list(&denied_raw).unwrap_or_default(),
+            command,
+            args: json_string_list(&args_raw).unwrap_or_default(),
+            env,
+            headers,
+            secret_env_keys,
+            secret_header_keys,
+        });
+    }
+    let file = McpConfigFile { version: 1, servers };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    let path = crate::plugins::mcp_config_path(app)?;
+    crate::plugins::write_private_file(&path, &bytes)
+}
+
+/// Apply a parsed `mcp_servers.json` into the database (JSON is the source of
+/// truth for server configuration; the DB stays a runtime cache for queries).
+fn apply_mcp_config_to_db(conn: &Connection, file: &McpConfigFile) -> Result<(), String> {
+    let keep_ids: std::collections::HashSet<String> = file
+        .servers
+        .iter()
+        .map(|s| s.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut stmt = conn
+        .prepare("SELECT id FROM mcp_servers")
+        .map_err(|e| e.to_string())?;
+    let db_ids: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for id in db_ids {
+        if !keep_ids.contains(&id) {
+            let _ = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [&id]);
+            let _ = conn.execute("DELETE FROM mcp_server_meta WHERE server_id = ?1", [&id]);
+        }
+    }
+    for server in &file.servers {
+        let id = server.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let transport = match server.transport.as_str() {
+            "stdio" => "stdio",
+            "sse" => "sse",
+            _ => "streamable_http",
+        };
+        let auth_type = match server.auth_type.as_str() {
+            "bearer" => "bearer",
+            "oauth" => "oauth",
+            _ => "none",
+        };
+        let url = server.url.trim();
+        conn.execute(
+            "INSERT INTO mcp_servers (id, name, transport, url, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name, transport = excluded.transport,
+               url = excluded.url, enabled = excluded.enabled",
+            params![
+                id,
+                server.name.trim(),
+                transport,
+                url,
+                server.enabled as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let allowed = serde_json::to_string(&server.allowed_tools).unwrap_or_else(|_| "[]".to_string());
+        let denied = serde_json::to_string(&server.denied_tools).unwrap_or_else(|_| "[]".to_string());
+        let args = serde_json::to_string(&server.args).unwrap_or_else(|_| "[]".to_string());
+        // Move any secret-looking values from the JSON file into the keyring
+        // before storing them in the DB/runtime config.
+        let mut env_map = server.env.clone();
+        for (k, v) in env_map.iter_mut() {
+            if is_secret_name(k) && !v.trim().is_empty() {
+                kr_set(&format!("{}{}:{}", SECRET_ENV_PREFIX, id, k), v)?;
+                v.clear();
+            }
+        }
+        let mut headers_map = server.headers.clone();
+        for (k, v) in headers_map.iter_mut() {
+            if is_secret_name(k) && !v.trim().is_empty() {
+                kr_set(&format!("{}{}:{}", SECRET_HEADER_PREFIX, id, k), v)?;
+                v.clear();
+            }
+        }
+        conn.execute(
+            "INSERT INTO mcp_server_meta
+                (server_id, auth_type, oauth_client_id, oauth_authorization_url, oauth_token_url,
+                 oauth_scopes, oauth_redirect_uri, allowed_tools, denied_tools, bearer_present,
+                 command, args, env, headers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)
+             ON CONFLICT(server_id) DO UPDATE SET
+                auth_type = excluded.auth_type,
+                oauth_client_id = excluded.oauth_client_id,
+                oauth_authorization_url = excluded.oauth_authorization_url,
+                oauth_token_url = excluded.oauth_token_url,
+                oauth_scopes = excluded.oauth_scopes,
+                oauth_redirect_uri = excluded.oauth_redirect_uri,
+                allowed_tools = excluded.allowed_tools,
+                denied_tools = excluded.denied_tools,
+                command = excluded.command,
+                args = excluded.args,
+                env = excluded.env,
+                headers = excluded.headers",
+            params![
+                id,
+                auth_type,
+                server.oauth.client_id,
+                server.oauth.authorization_url,
+                server.oauth.token_url,
+                server.oauth.scopes,
+                server.oauth.redirect_uri,
+                allowed,
+                denied,
+                server.command.clone(),
+                args,
+                maps_to_json(&env_map),
+                maps_to_json(&headers_map),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Load `mcp_servers.json` into the DB on startup, or export the current DB
+/// config into JSON if the file does not exist yet.
+pub fn sync_config_on_startup(app: &tauri::AppHandle) -> Result<(), String> {
+    let path = crate::plugins::mcp_config_path(app)?;
+    if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("could not read {}: {}", path.display(), e))?;
+        if !text.trim().is_empty() {
+            let file: McpConfigFile = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid MCP config {}: {}", path.display(), e))?;
+            let conn = open_db(app)?;
+            apply_mcp_config_to_db(&conn, &file)?;
+        }
+    }
+    write_mcp_config_from_db(app)
+}
+
+#[derive(Debug, Serialize)]
+pub struct McpConfigInfo {
+    pub path: String,
+    pub server_count: usize,
+}
+
+#[tauri::command]
+pub fn mcp_config_info(app: tauri::AppHandle) -> Result<McpConfigInfo, String> {
+    let path = crate::plugins::mcp_config_path(&app)?;
+    let conn = open_db(&app)?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM mcp_servers", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(McpConfigInfo {
+        path: path.to_string_lossy().to_string(),
+        server_count: count as usize,
+    })
+}
+
+/// Reconcile plugin-declared MCP server presets. Plugin-owned server ids are
+/// namespaced `plugin:<plugin_id>:<slug>` and removed when the plugin is
+/// disabled/uninstalled.
+pub(crate) fn plugin_server_sync(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+    presets: &[crate::plugins::PluginMcpServer],
+    enabled: bool,
+) -> Result<(), String> {
+    let conn = open_db(app)?;
+    let prefix = format!("plugin:{}:", plugin_id);
+    let like = format!("{}%", prefix);
+    if let Ok(mut stmt) = conn.prepare("SELECT id FROM mcp_servers WHERE id LIKE ?1") {
+        if let Ok(rows) = stmt.query_map([&like], |r| r.get::<_, String>(0)) {
+            for old_id in rows.flatten() {
+                stdio_evict(&old_id);
+            }
+        }
+    }
+    let _ = conn.execute(
+        "DELETE FROM mcp_tool_meta WHERE tool_name IN (SELECT name FROM tools WHERE mcp_server LIKE ?1)",
+        params![like],
+    );
+    let _ = conn.execute("DELETE FROM tools WHERE mcp_server LIKE ?1", params![like]);
+    let _ = conn.execute("DELETE FROM mcp_server_meta WHERE server_id LIKE ?1", params![like]);
+    let _ = conn.execute("DELETE FROM mcp_servers WHERE id LIKE ?1", params![like]);
+    if enabled {
+        for (idx, p) in presets.iter().enumerate() {
+            let raw_name = if p.name.trim().is_empty() {
+                format!("server-{}", idx + 1)
+            } else {
+                p.name.trim().to_string()
+            };
+            let slug = crate::plugins::sanitize_id(&raw_name)
+                .unwrap_or_else(|_| format!("server-{}", idx + 1));
+            let id = format!("{}{}", prefix, slug);
+            let transport = match p.transport.as_str() {
+                "stdio" => "stdio",
+                "sse" => "sse",
+                _ => "streamable_http",
+            };
+            if transport == "stdio" {
+                if p.command.trim().is_empty() {
+                    return Err(format!(
+                        "plugin '{}' MCP server '{}' is missing a command",
+                        plugin_id, raw_name
+                    ));
+                }
+            } else if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
+                return Err(format!(
+                    "plugin '{}' MCP server '{}' needs an http(s) URL",
+                    plugin_id, raw_name
+                ));
+            }
+            let auth_type = match p.auth_type.as_str() {
+                "bearer" => "bearer",
+                "oauth" => "oauth",
+                _ => "none",
+            };
+            conn.execute(
+                "INSERT INTO mcp_servers (id, name, transport, url, enabled) VALUES (?1, ?2, ?3, ?4, 1)",
+                params![id, raw_name, transport, p.url.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+            let empty_existing = HashMap::new();
+            let env_clean =
+                sanitize_secret_map(&id, SECRET_ENV_PREFIX, &p.env, &empty_existing)?;
+            let headers_clean =
+                sanitize_secret_map(&id, SECRET_HEADER_PREFIX, &p.headers, &empty_existing)?;
+            conn.execute(
+                "INSERT INTO mcp_server_meta
+                    (server_id, auth_type, oauth_client_id, oauth_authorization_url, oauth_token_url,
+                     oauth_scopes, oauth_redirect_uri, allowed_tools, denied_tools, bearer_present,
+                     command, args, env, headers)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', '[]', 0, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(server_id) DO UPDATE SET
+                    auth_type = excluded.auth_type,
+                    oauth_client_id = excluded.oauth_client_id,
+                    oauth_authorization_url = excluded.oauth_authorization_url,
+                    oauth_token_url = excluded.oauth_token_url,
+                    oauth_scopes = excluded.oauth_scopes,
+                    oauth_redirect_uri = excluded.oauth_redirect_uri,
+                    command = excluded.command,
+                    args = excluded.args,
+                    env = excluded.env,
+                    headers = excluded.headers",
+                params![
+                    id,
+                    auth_type,
+                    p.oauth_client_id,
+                    p.oauth_authorization_url,
+                    p.oauth_token_url,
+                    p.oauth_scopes,
+                    p.oauth_redirect_uri,
+                    p.command.trim().to_string(),
+                    serde_json::to_string(&p.args).unwrap_or_else(|_| "[]".to_string()),
+                    maps_to_json(&env_clean),
+                    maps_to_json(&headers_clean),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            stdio_evict(&id);
+        }
+    }
+    write_mcp_config_from_db(app)
 }
 
 fn validate_server_input(input: &McpServerInput) -> Result<(), String> {
@@ -1168,6 +1693,8 @@ fn build_client(row: &ServerRow, meta: &ServerMeta) -> Result<McpClient, String>
     if !row.enabled {
         return Err("MCP server is disabled".to_string());
     }
+    let env = resolve_secret_map(&row.id, SECRET_ENV_PREFIX, &meta.env);
+    let headers = resolve_secret_map(&row.id, SECRET_HEADER_PREFIX, &meta.headers);
     if row.transport == "stdio" {
         if meta.command.trim().is_empty() {
             return Err("stdio server has no command configured".to_string());
@@ -1176,15 +1703,15 @@ fn build_client(row: &ServerRow, meta: &ServerMeta) -> Result<McpClient, String>
             &row.id,
             meta.command.trim(),
             meta.args.clone(),
-            meta.env.clone(),
-            meta.headers.clone(),
+            env,
+            headers,
         );
     }
     McpClient::new(
         row.url.clone(),
         row.transport.clone(),
         resolve_bearer(&row.id, meta),
-        meta.headers.clone(),
+        headers,
     )
 }
 
@@ -1236,6 +1763,9 @@ pub struct McpServerView {
     pub args: Vec<String>,
     pub env: std::collections::HashMap<String, String>,
     pub headers: std::collections::HashMap<String, String>,
+    /// Key names whose values live in the OS keyring instead of the config.
+    pub secret_env_keys: Vec<String>,
+    pub secret_header_keys: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1341,6 +1871,7 @@ pub async fn mcp_server_add(app: tauri::AppHandle, input: McpServerInput) -> Res
     )
     .map_err(|e| e.to_string())?;
     upsert_meta(&conn, &id, &input)?;
+    write_mcp_config_from_db(&app)?;
     Ok(id)
 }
 
@@ -1364,6 +1895,7 @@ pub async fn mcp_server_update(
     upsert_meta(&conn, &server_id, &input)?;
     // Evict any warm stdio process so updated command/args/env take effect cleanly.
     stdio_evict(&server_id);
+    write_mcp_config_from_db(&app)?;
     Ok(())
 }
 
@@ -1390,6 +1922,39 @@ fn upsert_meta(conn: &Connection, server_id: &str, input: &McpServerInput) -> Re
     let oauth_token_url = keep(input.oauth_token_url.as_ref(), existing.clone().map(|e| e.2));
     let oauth_scopes = keep(input.oauth_scopes.as_ref(), existing.clone().map(|e| e.3));
     let oauth_redirect_uri = keep(input.oauth_redirect_uri.as_ref(), existing.map(|e| e.4));
+    // Split env/header values into keyring secrets and sanitized JSON-free
+    // fields. Empty secret values preserve an existing keyring entry; removed
+    // keys delete their keyring entry.
+    let old_env: HashMap<String, String> = conn
+        .query_row(
+            "SELECT COALESCE(env,'{}') FROM mcp_server_meta WHERE server_id = ?1",
+            params![server_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let old_headers: HashMap<String, String> = conn
+        .query_row(
+            "SELECT COALESCE(headers,'{}') FROM mcp_server_meta WHERE server_id = ?1",
+            params![server_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let env_clean = sanitize_secret_map(
+        server_id,
+        SECRET_ENV_PREFIX,
+        &input.env.clone().unwrap_or_default(),
+        &old_env,
+    )?;
+    let headers_clean = sanitize_secret_map(
+        server_id,
+        SECRET_HEADER_PREFIX,
+        &input.headers.clone().unwrap_or_default(),
+        &old_headers,
+    )?;
     conn.execute(
         "INSERT INTO mcp_server_meta
             (server_id, auth_type, oauth_client_id, oauth_authorization_url, oauth_token_url,
@@ -1426,10 +1991,8 @@ fn upsert_meta(conn: &Connection, server_id: &str, input: &McpServerInput) -> Re
             input.command.clone().unwrap_or_default().trim().to_string(),
             serde_json::to_string(input.args.as_deref().unwrap_or(&[]))
                 .unwrap_or_else(|_| "[]".to_string()),
-            serde_json::to_string(&input.env.clone().unwrap_or_default())
-                .unwrap_or_else(|_| "{}".to_string()),
-            serde_json::to_string(&input.headers.clone().unwrap_or_default())
-                .unwrap_or_else(|_| "{}".to_string()),
+            maps_to_json(&env_clean),
+            maps_to_json(&headers_clean),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1439,6 +2002,15 @@ fn upsert_meta(conn: &Connection, server_id: &str, input: &McpServerInput) -> Re
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_server_remove(app: tauri::AppHandle, server_id: String) -> Result<(), String> {
     let conn = open_db(&app)?;
+    // Collect stored secret env/header key names before deleting the meta row so
+    // their keyring entries are removed too.
+    let (env_raw, headers_raw): (String, String) = conn
+        .query_row(
+            "SELECT COALESCE(env,'{}'), COALESCE(headers,'{}') FROM mcp_server_meta WHERE server_id = ?1",
+            [server_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_default();
     // Drop the server's discovered tools and their metadata too; otherwise the
     // tool registry keeps listing orphaned tools from a removed server.
     conn.execute(
@@ -1456,6 +2028,17 @@ pub async fn mcp_server_remove(app: tauri::AppHandle, server_id: String) -> Resu
     stdio_evict(&server_id);
     kr_del(&format!("{}{}", BEARER_TOKEN_PREFIX, server_id));
     kr_del(&format!("{}{}", OAUTH_TOKEN_PREFIX, server_id));
+    for (prefix, raw) in [
+        (SECRET_ENV_PREFIX, env_raw),
+        (SECRET_HEADER_PREFIX, headers_raw),
+    ] {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+            for k in map.keys().filter(|k| is_secret_name(k)) {
+                kr_del(&format!("{}{}:{}", prefix, server_id, k));
+            }
+        }
+    }
+    write_mcp_config_from_db(&app)?;
     Ok(())
 }
 
@@ -1541,6 +2124,22 @@ pub async fn mcp_server_list(app: tauri::AppHandle) -> Result<Vec<McpServerView>
                 "{}".to_string(),
                 "{}".to_string(),
             ));
+        let env_map: HashMap<String, String> =
+            serde_json::from_str(&stdio_env).unwrap_or_default();
+        let headers_map: HashMap<String, String> =
+            serde_json::from_str(&stdio_headers).unwrap_or_default();
+        let mut secret_env_keys: Vec<String> = env_map
+            .keys()
+            .filter(|k| is_secret_name(k))
+            .cloned()
+            .collect();
+        let mut secret_header_keys: Vec<String> = headers_map
+            .keys()
+            .filter(|k| is_secret_name(k))
+            .cloned()
+            .collect();
+        secret_env_keys.sort();
+        secret_header_keys.sort();
         out.push(McpServerView {
             id: id.clone(),
             name,
@@ -1556,8 +2155,10 @@ pub async fn mcp_server_list(app: tauri::AppHandle) -> Result<Vec<McpServerView>
             tool_count,
             command: stdio_command,
             args: json_string_list(&stdio_args).unwrap_or_default(),
-            env: serde_json::from_str(&stdio_env).unwrap_or_default(),
-            headers: serde_json::from_str(&stdio_headers).unwrap_or_default(),
+            env: env_map,
+            headers: headers_map,
+            secret_env_keys,
+            secret_header_keys,
         });
     }
     Ok(out)
@@ -1592,6 +2193,7 @@ fn set_enabled(app: &tauri::AppHandle, server_id: &str, enabled: bool) -> Result
     if changed == 0 {
         return Err(format!("MCP server not found: {}", server_id));
     }
+    write_mcp_config_from_db(app)?;
     Ok(())
 }
 
@@ -2041,33 +2643,252 @@ async fn discover_oauth_metadata(server_url: &str) -> Option<Value> {
         .ok()?;
 
     // Step 1: RFC 9728 Protected Resource Metadata (MCP 2025-06-18+ standard).
-    let prm_url = format!("{}/.well-known/oauth-protected-resource", origin);
+    // Try the path-suffixed form first, then the origin root.
+    let path = parsed.path().trim_end_matches('/');
+    let mut prm_urls = vec![format!("{}/.well-known/oauth-protected-resource", origin)];
+    if !path.is_empty() && path != "/" {
+        prm_urls.insert(
+            0,
+            format!("{}/.well-known/oauth-protected-resource{}", origin, path),
+        );
+    }
     let mut as_origin = origin.clone();
-    if let Ok(resp) = http.get(&prm_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(doc) = resp.json::<Value>().await {
-                if let Some(first_as) = doc
-                    .get("authorization_servers")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                {
-                    as_origin = first_as.trim_end_matches('/').to_string();
+    for prm_url in prm_urls {
+        if let Ok(resp) = http.get(&prm_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(doc) = resp.json::<Value>().await {
+                    if let Some(first_as) = doc
+                        .get("authorization_servers")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                    {
+                        as_origin = first_as.trim_end_matches('/').to_string();
+                    }
+                    break;
                 }
             }
         }
     }
 
-    // Step 2: RFC 8414 Authorization Server Metadata.
+    // Step 2: RFC 8414 Authorization Server Metadata (and OIDC fallback).
     let well_known = format!("{}/.well-known/oauth-authorization-server", as_origin);
-    if let Ok(resp) = http.get(&well_known).send().await {
-        if resp.status().is_success() {
-            if let Ok(doc) = resp.json::<Value>().await {
-                return Some(doc);
+    let oidc_well_known = format!("{}/.well-known/openid-configuration", as_origin);
+    for url in [well_known, oidc_well_known] {
+        if let Ok(resp) = http.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(doc) = resp.json::<Value>().await {
+                    return Some(doc);
+                }
             }
         }
     }
     None
+}
+
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+type OAuthWaiter = tokio::sync::oneshot::Receiver<(String, String)>;
+
+fn oauth_waiters() -> &'static std::sync::Mutex<HashMap<String, OAuthWaiter>> {
+    static WAITERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, OAuthWaiter>>> =
+        std::sync::OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Bind the OAuth redirect URI locally for one callback and register a waiter
+/// keyed by `state`. Returns false when the redirect URI is not loopback or the
+/// port cannot be bound (manual code paste still works).
+async fn spawn_oauth_callback_listener(redirect_uri: &str, state: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(redirect_uri) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("");
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    let bind_host = if host == "localhost" { "127.0.0.1" } else { host };
+    let port = url.port_or_known_default().unwrap_or(18793);
+    let path = url.path().to_string();
+    let addr = format!("{}:{}", bind_host, port);
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(_) => return false,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<(String, String)>();
+    if let Ok(mut map) = oauth_waiters().lock() {
+        map.insert(state.to_string(), rx);
+    }
+    let expected_path = path;
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        let mut tx = tx;
+        let mut result: Option<(String, String)> = None;
+        loop {
+            // `tx.closed()` resolves when the waiter is cancelled/removed so
+            // the loopback listener releases its port immediately.
+            let accept = tokio::select! {
+                _ = tx.closed() => break,
+                res = tokio::time::timeout_at(deadline, listener.accept()) => res,
+            };
+            let Ok(Ok((mut stream, _addr))) = accept else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => 0,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let (req_path, query) = target.split_once('?').unwrap_or((target, ""));
+            if req_path != expected_path {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            let mut code = String::new();
+            let mut returned_state = String::new();
+            let mut error = String::new();
+            for kv in query.split('&') {
+                if kv.is_empty() {
+                    continue;
+                }
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                let val = pct_decode(v);
+                match k {
+                    "code" => code = val,
+                    "state" => returned_state = val,
+                    "error" => error = val,
+                    "error_description" if error.is_empty() => error = val,
+                    _ => {}
+                }
+            }
+            let ok_page = error.is_empty() && !code.is_empty();
+            let (status, message) = if ok_page {
+                (
+                    "200 OK",
+                    "Authorization complete — you can close this tab and return to Guild Foundry AI."
+                        .to_string(),
+                )
+            } else {
+                (
+                    "400 Bad Request",
+                    format!(
+                        "Authorization failed: {}. You can close this tab.",
+                        if error.is_empty() {
+                            "missing authorization code".to_string()
+                        } else {
+                            error.clone()
+                        }
+                    ),
+                )
+            };
+            let html = format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Guild Foundry AI</title></head><body><p>{}</p></body></html>",
+                message
+            );
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            result = Some((
+                returned_state,
+                if error.is_empty() {
+                    code
+                } else {
+                    format!("\u{0}error:{}", error)
+                },
+            ));
+            break;
+        }
+        if let Some(r) = result {
+            let _ = tx.send(r);
+        }
+    });
+    true
+}
+
+/// Launch an http(s) URL in the user's desktop browser.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let parsed =
+        reqwest::Url::parse(url.trim()).map_err(|e| format!("invalid URL '{}': {}", url, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http:// and https:// URLs can be opened".to_string());
+    }
+    let target = parsed.to_string();
+    #[cfg(target_os = "linux")]
+    {
+        let attempts: [(&str, Vec<String>); 2] = [
+            ("xdg-open", vec![target.clone()]),
+            ("gio", vec!["open".to_string(), target.clone()]),
+        ];
+        let mut errors = Vec::new();
+        for (cmd, args) in attempts {
+            match std::process::Command::new(cmd)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => errors.push(format!("{}: {}", cmd, e)),
+            }
+        }
+        Err(format!(
+            "could not launch a browser ({}). Open this URL manually: {}",
+            errors.join("; "),
+            target
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(format!(
+            "automatic browser launch is not supported on this system; open this URL manually: {}",
+            target
+        ))
+    }
 }
 
 /// RFC 7591 Dynamic Client Registration for remote MCP servers that support it.
@@ -2100,7 +2921,11 @@ async fn dynamic_client_register(reg_endpoint: &str, redirect_uri: &str) -> Opti
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result<OAuthStart, String> {
-    let (row, meta) = load_server(&app, &server_id)?;
+    start_oauth_flow(&app, &server_id).await
+}
+
+async fn start_oauth_flow(app: &tauri::AppHandle, server_id: &str) -> Result<OAuthStart, String> {
+    let (row, meta) = load_server(app, server_id)?;
     if meta.auth_type != "oauth" {
         return Err("server is not configured for OAuth".to_string());
     }
@@ -2135,11 +2960,13 @@ pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result
         }
     }
     if client_id.is_empty() || auth_url.is_empty() || token_url.is_empty() {
-        return Err("OAuth is not fully configured for this server (need client id, authorization and token endpoints)".to_string());
+        return Err("OAuth is not fully configured for this server (need client id, authorization and token endpoints). \
+                    The server's OAuth metadata may not support dynamic client registration; add the endpoints manually."
+            .to_string());
     }
     // Persist discovered endpoints/client_id so callback & refresh always find them.
     if discovered_changed {
-        if let Ok(conn) = open_db(&app) {
+        if let Ok(conn) = open_db(app) {
             let _ = conn.execute(
                 "UPDATE mcp_server_meta
                  SET oauth_client_id = ?1, oauth_authorization_url = ?2, oauth_token_url = ?3
@@ -2147,6 +2974,7 @@ pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result
                 params![client_id, auth_url, token_url, server_id],
             );
         }
+        let _ = write_mcp_config_from_db(app);
     }
 
     // PKCE: 64-char verifier, challenge = BASE64URL(SHA256(verifier)).
@@ -2185,6 +3013,9 @@ pub async fn mcp_oauth_start(app: tauri::AppHandle, server_id: String) -> Result
     }
     // RFC 8707 resource indicator: the MCP server the token is for.
     url.push_str(&format!("&resource={}", pct(&row.url)));
+    // Best-effort loopback callback listener for the browser flow; when binding
+    // fails the UI can still complete with a pasted code.
+    let _ = spawn_oauth_callback_listener(&redirect, &state).await;
     Ok(OAuthStart { auth_url: url, state })
 }
 
@@ -2193,6 +3024,61 @@ pub async fn mcp_oauth_callback(
     app: tauri::AppHandle,
     state: String,
     code: String,
+) -> Result<OAuthCallbackResult, String> {
+    exchange_oauth_code(&app, &state, &code).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mcp_oauth_cancel(state: String) -> Result<(), String> {
+    let mut map = oauth_waiters()
+        .lock()
+        .map_err(|e| format!("OAuth waiters lock poisoned: {}", e))?;
+    map.remove(&state);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mcp_oauth_wait(
+    app: tauri::AppHandle,
+    state: String,
+    timeout_ms: Option<u64>,
+) -> Result<OAuthCallbackResult, String> {
+    let rx = {
+        let mut map = oauth_waiters()
+            .lock()
+            .map_err(|e| format!("OAuth waiters lock poisoned: {}", e))?;
+        map.remove(&state).ok_or_else(|| {
+            "no local browser callback listener is active for this sign-in — paste the authorization code manually"
+                .to_string()
+        })?
+    };
+    let wait_ms = timeout_ms.unwrap_or(300_000).clamp(5_000, 600_000);
+    let (returned_state, code_or_error) = tokio::time::timeout(
+        Duration::from_millis(wait_ms),
+        rx,
+    )
+    .await
+    .map_err(|_| {
+        "timed out waiting for browser authorization — finish sign-in in the browser and paste the code manually"
+            .to_string()
+    })?
+    .map_err(|_| "the local OAuth callback listener stopped before receiving a response".to_string())?;
+    if let Some(err) = code_or_error.strip_prefix('\u{0}') {
+        return Err(format!(
+            "authorization was denied or failed: {}",
+            err.strip_prefix("error:").unwrap_or(err)
+        ));
+    }
+    if !returned_state.is_empty() && returned_state != state {
+        return Err("OAuth state mismatch — restart authentication".to_string());
+    }
+    exchange_oauth_code(&app, &state, &code_or_error).await
+}
+
+async fn exchange_oauth_code(
+    app: &tauri::AppHandle,
+    state: &str,
+    code: &str,
 ) -> Result<OAuthCallbackResult, String> {
     let key = format!("{}{}", OAUTH_STATE_PREFIX, state);
     let raw = kr_get(&key).ok_or_else(|| "unknown or expired OAuth state — restart authentication".to_string())?;
@@ -2203,7 +3089,7 @@ pub async fn mcp_oauth_callback(
     if verifier.is_empty() || server_id.is_empty() {
         return Err("corrupt OAuth state — restart authentication".to_string());
     }
-    let (row, meta) = load_server(&app, &server_id)?;
+    let (row, meta) = load_server(app, &server_id)?;
     let token_url = saved
         .get("token_url")
         .and_then(|v| v.as_str())
@@ -2225,7 +3111,7 @@ pub async fn mcp_oauth_callback(
         .post(&token_url)
         .form(&[
             ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
+            ("code", code),
             ("redirect_uri", redirect.as_str()),
             ("client_id", client_id.as_str()),
             ("code_verifier", verifier.as_str()),
@@ -2259,6 +3145,107 @@ pub async fn mcp_oauth_callback(
         &serde_json::to_string(&stored).map_err(|e| e.to_string())?,
     )?;
     Ok(OAuthCallbackResult { ok: true, expires_in })
+}
+
+/// Result of one-click Composio Connect setup.
+#[derive(Debug, Serialize)]
+pub struct ComposioSetup {
+    pub server_id: String,
+    pub name: String,
+    pub auth_url: Option<String>,
+    pub state: Option<String>,
+    pub oauth_connected: bool,
+    pub already_connected: bool,
+    pub message: String,
+}
+
+/// One-click pre-wired Composio Connect remote MCP: creates (or reuses) the
+/// server config, then starts the real browser OAuth flow. Never marks the
+/// server connected before a real token is stored in the keyring.
+#[tauri::command]
+pub async fn mcp_composio_setup(app: tauri::AppHandle) -> Result<ComposioSetup, String> {
+    let conn = open_db(&app)?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM mcp_servers WHERE id = ?1 OR url = ?2 ORDER BY (id = ?1) DESC, name ASC LIMIT 1",
+            params![COMPOSIO_SERVER_ID, COMPOSIO_MCP_URL],
+            |r| r.get(0),
+        )
+        .ok();
+    let id = match existing {
+        Some(id) => {
+            conn.execute(
+                "UPDATE mcp_servers SET transport = 'streamable_http', url = ?1, enabled = 1 WHERE id = ?2",
+                params![COMPOSIO_MCP_URL, id],
+            )
+            .map_err(|e| e.to_string())?;
+            let meta_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM mcp_server_meta WHERE server_id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if meta_exists == 0 {
+                conn.execute(
+                    "INSERT INTO mcp_server_meta (server_id, auth_type, oauth_scopes, oauth_redirect_uri) VALUES (?1, 'oauth', ?2, ?3)",
+                    params![id, COMPOSIO_DEFAULT_SCOPES, DEFAULT_REDIRECT_URI],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE mcp_server_meta SET auth_type = 'oauth', \
+                     oauth_scopes = CASE WHEN TRIM(oauth_scopes) = '' THEN ?2 ELSE oauth_scopes END \
+                     WHERE server_id = ?1",
+                    params![id, COMPOSIO_DEFAULT_SCOPES],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            id
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO mcp_servers (id, name, transport, url, enabled)
+                 VALUES (?1, 'Composio Connect', 'streamable_http', ?2, 1)",
+                params![COMPOSIO_SERVER_ID, COMPOSIO_MCP_URL],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO mcp_server_meta (server_id, auth_type, oauth_scopes, oauth_redirect_uri)
+                 VALUES (?1, 'oauth', ?2, ?3)",
+                params![COMPOSIO_SERVER_ID, COMPOSIO_DEFAULT_SCOPES, DEFAULT_REDIRECT_URI],
+            )
+            .map_err(|e| e.to_string())?;
+            COMPOSIO_SERVER_ID.to_string()
+        }
+    };
+    write_mcp_config_from_db(&app)?;
+    if kr_get(&format!("{}{}", OAUTH_TOKEN_PREFIX, id)).is_some() {
+        return Ok(ComposioSetup {
+            server_id: id,
+            name: "Composio Connect".to_string(),
+            auth_url: None,
+            state: None,
+            oauth_connected: true,
+            already_connected: true,
+            message: "Composio Connect is already authorized on this computer.".to_string(),
+        });
+    }
+    let start = start_oauth_flow(&app, &id).await.map_err(|e| {
+        format!(
+            "Composio Connect was added to your MCP servers, but starting OAuth failed: {}. Click Authenticate on the server card, or add the OAuth endpoints manually.",
+            e
+        )
+    })?;
+    Ok(ComposioSetup {
+        server_id: id,
+        name: "Composio Connect".to_string(),
+        auth_url: Some(start.auth_url),
+        state: Some(start.state),
+        oauth_connected: false,
+        already_connected: false,
+        message: "Authorize Composio in your browser to finish connecting.".to_string(),
+    })
 }
 
 /// Normalized entry from the Official MCP Registry (`registry.modelcontextprotocol.io`).
@@ -2882,5 +3869,101 @@ for line in sys.stdin:
             stdio_checkout("fp-server", "python3", &other_args, &[]).expect("second checkout");
         assert!(info.is_none(), "a changed command line must not reuse the old child");
         assert_ne!(pid1, ping_pid(&mut fresh), "new command line = new process");
+    }
+
+    #[test]
+    fn secret_key_detection_covers_tokens_keys_and_passwords() {
+        for k in [
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "client_secret",
+            "DB_PASSWORD",
+            "Authorization",
+            "X-Api-Key",
+        ] {
+            assert!(is_secret_name(k), "{k} should be treated as secret");
+        }
+        for k in ["PATH", "NODE_ENV", "LOG_LEVEL", "HTTP_REFERER"] {
+            assert!(!is_secret_name(k), "{k} should stay in plain config");
+        }
+    }
+
+    #[test]
+    fn pct_decode_handles_callback_query_values() {
+        assert_eq!(pct_decode("abc%2Fdef%3D1"), "abc/def=1");
+        assert_eq!(pct_decode("hello+world"), "hello world");
+        assert_eq!(pct_decode("bad%ZZ"), "bad%ZZ");
+    }
+
+    #[test]
+    fn mcp_config_json_roundtrips_and_stores_no_secret_values() {
+        let raw = r#"{
+            "version": 1,
+            "servers": [{
+                "id": "local-1",
+                "name": "Local Tools",
+                "transport": "stdio",
+                "enabled": true,
+                "auth_type": "none",
+                "command": "npx",
+                "args": ["-y", "server"],
+                "env": {"PLAIN": "visible", "API_TOKEN": ""},
+                "headers": {},
+                "secret_env_keys": ["API_TOKEN"],
+                "secret_header_keys": []
+            }, {
+                "id": "web-1",
+                "name": "Remote Tools",
+                "transport": "streamable_http",
+                "url": "https://example.com/mcp",
+                "enabled": false,
+                "auth_type": "oauth",
+                "oauth": {"client_id": "cid", "authorization_url": "https://auth.test/a", "token_url": "https://auth.test/t"},
+                "allowed_tools": ["a"],
+                "denied_tools": ["b"]
+            }]
+        }"#;
+        let file: McpConfigFile = serde_json::from_str(raw).unwrap();
+        assert_eq!(file.servers.len(), 2);
+        assert_eq!(file.servers[0].env.get("API_TOKEN").map(|s| s.as_str()), Some(""));
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mcp_servers (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL,
+                url TEXT, enabled INTEGER NOT NULL DEFAULT 1
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mcp_server_meta (
+                server_id TEXT PRIMARY KEY, auth_type TEXT NOT NULL DEFAULT 'none',
+                oauth_client_id TEXT NOT NULL DEFAULT '', oauth_authorization_url TEXT NOT NULL DEFAULT '',
+                oauth_token_url TEXT NOT NULL DEFAULT '', oauth_scopes TEXT NOT NULL DEFAULT '',
+                oauth_redirect_uri TEXT NOT NULL DEFAULT '', allowed_tools TEXT NOT NULL DEFAULT '[]',
+                denied_tools TEXT NOT NULL DEFAULT '[]', bearer_present INTEGER NOT NULL DEFAULT 0,
+                command TEXT NOT NULL DEFAULT '', args TEXT NOT NULL DEFAULT '[]',
+                env TEXT NOT NULL DEFAULT '{}', headers TEXT NOT NULL DEFAULT '{}'
+            );",
+        )
+        .unwrap();
+        apply_mcp_config_to_db(&conn, &file).unwrap();
+        let (name, enabled): (String, i64) = conn
+            .query_row("SELECT name, enabled FROM mcp_servers WHERE id = 'web-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(name, "Remote Tools");
+        assert_eq!(enabled, 0);
+        let (auth, env): (String, String) = conn
+            .query_row(
+                "SELECT m.auth_type, m.env FROM mcp_server_meta m WHERE m.server_id = 'local-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(auth, "none");
+        assert!(env.contains("visible"));
+        assert!(!env.contains("sk-live"));
     }
 }

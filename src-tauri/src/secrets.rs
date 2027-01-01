@@ -14,6 +14,10 @@
 use std::path::PathBuf;
 use tauri::Manager;
 
+/// Service name shared by every keyring entry written or read by this app
+/// (providers, MCP OAuth tokens/bearer tokens, MCP secret env/headers, etc.).
+pub(crate) const KEYRING_SERVICE: &str = "guild-foundry-ai";
+
 /// Locate the application SQLite database (same file db.rs manages).
 pub(crate) fn db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -22,7 +26,7 @@ pub(crate) fn db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn keyring_entry(key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("guild-foundry-ai", key).map_err(|e| {
+    keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("No such secret service")
             || msg.contains("not provided by any")
@@ -50,6 +54,27 @@ fn ensure_index(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// exposing it to the frontend.
 pub(crate) fn keyring_get(key: &str) -> Option<String> {
     keyring_entry(key).ok()?.get_password().ok()
+}
+
+/// Non-command helper for other backend modules (MCP tokens/secret headers):
+/// store a secret in the OS keyring under the shared app service.
+pub(crate) fn keyring_set(key: &str, value: &str) -> Result<(), String> {
+    let k = validate_key(key)?;
+    if value.is_empty() {
+        return Err("refused: empty secret value".to_string());
+    }
+    keyring_entry(k)?
+        .set_password(value)
+        .map_err(|e| e.to_string())
+}
+
+/// Non-command helper: remove a secret from the OS keyring (missing = ok).
+pub(crate) fn keyring_del(key: &str) {
+    if let Ok(k) = validate_key(key) {
+        if let Ok(entry) = keyring_entry(k) {
+            let _ = entry.delete_credential();
+        }
+    }
 }
 
 fn validate_key(key: &str) -> Result<&str, String> {

@@ -1,0 +1,124 @@
+/* Plugins, Skills & Marketplaces panel */
+.plugins-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+.plugins-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.plugins-title {
+  margin: 0;
+  font-size: 18px;
+}
+.plugins-muted {
+  color: var(--gf-muted);
+  margin: 0;
+}
+.plugins-small {
+  font-size: 12px;
+}
+.plugins-mono {
+  font-family: var(--gf-mono, monospace);
+}
+.plugins-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.plugins-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--gf-border);
+  padding-bottom: 6px;
+}
+.plugins-tabs button {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--gf-muted);
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.plugins-tabs button.active {
+  color: var(--gf-text, inherit);
+  border-color: var(--gf-border);
+  background: var(--gf-panel);
+  font-weight: 600;
+}
+.plugins-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.plugins-card {
+  border: 1px solid var(--gf-border);
+  border-radius: 8px;
+  background: var(--gf-panel);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.plugins-card-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.plugins-name {
+  font-weight: 600;
+}
+.plugins-badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border: 1px solid var(--gf-border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  color: var(--gf-muted);
+}
+.plugins-badge.ok {
+  color: var(--gf-ok, #2e9e5b);
+  border-color: var(--gf-ok, #2e9e5b);
+}
+.plugins-badge.off {
+  color: var(--gf-warn, #b8860b);
+  border-color: var(--gf-warn, #b8860b);
+}
+.plugins-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--gf-muted);
+}
+.plugins-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.plugins-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+.plugins-details summary {
+  cursor: pointer;
+}
+.plugins-err {
+  color: var(--gf-err, #c0392b);
+  margin: 0;
+}

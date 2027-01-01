@@ -22,6 +22,7 @@ import type { ThemeMode } from '../SettingsDrawer';
 import { ToolPanel } from '../tools/ToolPanel';
 import { ConnectionsPanel } from '../connections/ConnectionsPanel';
 import { McpPanel } from '../mcp/McpPanel';
+import { PluginsPanel } from '../plugins/PluginsPanel';
 import { SecurityView } from '../security/SecurityView';
 import { DiagnosticsPanel } from '../diagnostics/DiagnosticsPanel';
 import { UpdaterPanel } from '../diagnostics/UpdaterPanel';
@@ -166,7 +167,7 @@ function Tri({
 }
 
 type HubTab = 'connections' | 'appearance' | 'usage' | 'health' | 'safety' | 'advanced';
-type AdvancedTab = 'mcp' | 'tools' | 'prompts';
+type AdvancedTab = 'mcp' | 'plugins' | 'tools' | 'prompts';
 
 const PROMPT_FIELDS = [
   { id: 'agent-harness', label: 'Personal Chat Assistant' },
@@ -654,6 +655,7 @@ export function SystemHub(props: Props): React.ReactElement {
                 {(
                   [
                     ['mcp', 'MCP Servers & Registry'],
+                    ['plugins', 'Plugins, Skills & Marketplaces'],
                     ['tools', 'Tool Registry'],
                     ['prompts', 'Custom System Prompts'],
                   ] as [AdvancedTab, string][]
@@ -665,6 +667,7 @@ export function SystemHub(props: Props): React.ReactElement {
               </div>
               <div className="hub-fill">
                 {advTab === 'mcp' && <McpPanel onToast={onToast} />}
+                {advTab === 'plugins' && <PluginsPanel onToast={onToast} />}
                 {advTab === 'tools' && <ToolPanel onToast={onToast} />}
                 {advTab === 'prompts' && <SystemPromptsPanel onToast={onToast} />}
               </div>

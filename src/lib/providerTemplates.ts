@@ -134,10 +134,10 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     'together',
     'Together AI',
     'openai-compatible',
-    'https://api.together.ai/v1',
+    'https://api.together.xyz/v1',
     '/models',
     'Together API key',
-    'Get a key at api.together.ai → Settings. OpenAI-compatible chat + open-weight catalog.',
+    'Get a key at api.together.xyz → Settings. OpenAI-compatible chat + open-weight catalog.',
   ),
   t(
     'nvidia',

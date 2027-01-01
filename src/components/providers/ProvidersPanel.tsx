@@ -14,6 +14,8 @@ import {
   refreshModels,
   upsertProvider,
   deleteProvider,
+  normalizeProviderBaseUrl,
+  joinProviderUrl,
   type ProviderKind,
   type ProviderSummary,
   type HandshakeReport,
@@ -207,13 +209,13 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
       if (report.ok) {
         onToast(`${p.name}: CONNECTED — ${report.models_found} models`);
       } else {
-        onToast(`${p.name}: ERROR [${report.raw_code}] — ${report.layman}`);
+        onToast(`${p.name}: ERROR [${report.raw_code}] — ${report.layman}: ${report.detail}`);
       }
     } catch (err) {
       onToast(
         err instanceof DesktopCapabilityRequired
           ? 'Desktop Capability Required'
-          : 'Handshake failed',
+          : `Handshake failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       setBusy(null);
@@ -350,7 +352,12 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
 
   const kindMeta = KINDS.find((k) => k.id === form?.kind);
   const isCliKind = form?.kind === 'command-code';
-  const handshakePreview = form ? `${form.base_url.replace(/\/$/, '')}${form.models_path || '/models'}` : '';
+  const handshakePreview = form && form.base_url.trim()
+    ? joinProviderUrl(
+        normalizeProviderBaseUrl(form.base_url, form.kind),
+        form.models_path || MODELS_PATH_HINT[form.kind] || '/models',
+      )
+    : '';
   const activeTemplateHelp = selectedTemplate?.help
     ?? PROVIDER_TEMPLATES.find((tpl) => tpl.name === form?.name)?.help;
 
@@ -612,12 +619,25 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
                   <span className="raw">[{report.raw_code}]</span> {report.layman}
                 </div>
                 <div className="gf-muted">{report.detail}</div>
+                {report.request_url && (
+                  <div className="gf-muted" style={{ fontFamily: 'var(--gf-mono)', fontSize: 11 }}>
+                    URL: {report.request_url}
+                  </div>
+                )}
               </div>
             )}
             {p.status === 'error' && !(report && !report.ok) && p.last_error_code && (
               <div className="gf-err-detail">
-                <span className="raw">[{p.last_error_code}]</span> — reconnect to
-                see the full explanation.
+                <div>
+                  <span className="raw">[{p.last_error_code}]</span>
+                  {p.last_error_detail ? '' : ' — reconnect to see the full explanation.'}
+                </div>
+                {p.last_error_detail && <div className="gf-muted">{p.last_error_detail}</div>}
+                {p.last_error_url && (
+                  <div className="gf-muted" style={{ fontFamily: 'var(--gf-mono)', fontSize: 11 }}>
+                    URL: {p.last_error_url}
+                  </div>
+                )}
               </div>
             )}
             <div className="gf-provider-actions">
