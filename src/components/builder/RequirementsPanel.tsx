@@ -2,9 +2,10 @@
 // Phase 5 — Requirements engine panel: Q&A with the Supervisor refines the
 // requirements document, which is saved via requirements_upsert; the
 // architecture sign-off flips architecture_approved; ADRs are listed and can
-// be added manually.
+// be added manually. Requirements render as an editable list by default with
+// raw JSON and the ADR form available on demand.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '../../lib/api';
 import { streamChat } from '../../lib/chat';
 import type { AdrRow, ModelChoice, RequirementsDoc } from './types';
@@ -12,6 +13,42 @@ import type { AdrRow, ModelChoice, RequirementsDoc } from './types';
 interface QA {
   q: string;
   a: string;
+}
+
+type RequirementListKey = 'goals' | 'functional' | 'non_functional' | 'open_questions';
+
+const LIST_FIELDS: Array<{ key: RequirementListKey; label: string; placeholder: string }> = [
+  { key: 'goals', label: 'Goals', placeholder: 'Add a goal' },
+  { key: 'functional', label: 'Functional requirements', placeholder: 'Add a functional requirement' },
+  { key: 'non_functional', label: 'Non-functional requirements', placeholder: 'Add a non-functional requirement' },
+  { key: 'open_questions', label: 'Open questions', placeholder: 'Add an open question' },
+];
+
+function parseRequirementsDoc(raw: string): Record<string, unknown> | null {
+  if (!raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function listValues(doc: Record<string, unknown>, key: RequirementListKey): string[] {
+  const value = doc[key];
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    if (typeof item === 'string') return item;
+    if (item === null || item === undefined) return '';
+    try {
+      return JSON.stringify(item);
+    } catch {
+      return String(item);
+    }
+  });
 }
 
 export default function RequirementsPanel({
@@ -23,11 +60,15 @@ export default function RequirementsPanel({
   model: ModelChoice;
   onChanged: () => void;
 }) {
-  const [doc, setDoc] = useState('');
+  const [doc, setDoc] = useState(() => JSON.stringify({ summary: '' }, null, 2));
   const [approved, setApproved] = useState(false);
   const [qa, setQa] = useState<QA[]>([]);
+  const [draft, setDraft] = useState<QA | null>(null);
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
+  const cancelRef = useRef<(() => void) | null>(null);
+  const cancelRequestedRef = useRef(false);
+  const mountedRef = useRef(true);
   const [adrs, setAdrs] = useState<AdrRow[]>([]);
   const [adrTitle, setAdrTitle] = useState('');
   const [adrContext, setAdrContext] = useState('');
@@ -36,6 +77,8 @@ export default function RequirementsPanel({
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
   const [supervisorPrompt, setSupervisorPrompt] = useState('');
+  const [editJson, setEditJson] = useState(false);
+  const [addAdrOpen, setAddAdrOpen] = useState(false);
 
   const load = useCallback(() => {
     invoke<Record<string, string>>('settings_load_prompts')
@@ -60,6 +103,25 @@ export default function RequirementsPanel({
     load();
   }, [load]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRequestedRef.current = true;
+      cancelRef.current?.();
+      cancelRef.current = null;
+    };
+  }, []);
+
+  const parsedDoc = useMemo(() => parseRequirementsDoc(doc), [doc]);
+
+  const updateDoc = (mutate: (next: Record<string, unknown>) => void) => {
+    const base = parseRequirementsDoc(doc) ?? {};
+    const next = { ...base };
+    mutate(next);
+    setDoc(JSON.stringify(next, null, 2));
+  };
+
   const ask = async () => {
     const q = question.trim();
     if (!q || busy) return;
@@ -70,9 +132,18 @@ export default function RequirementsPanel({
     setBusy(true);
     setError('');
     setQuestion('');
+    cancelRequestedRef.current = false;
+    let a = '';
+    let settled = false;
+    setDraft({ q, a: '' });
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cancelRef.current = null;
+      fn();
+    };
     try {
-      let a = '';
-      await streamChat(
+      const cleanup = await streamChat(
         {
           providerId: model.providerId,
           modelId: model.modelId,
@@ -90,21 +161,45 @@ export default function RequirementsPanel({
         {
           onDelta: (d) => {
             a += d;
+            setDraft({ q, a });
           },
           onDone: () => {
-            setQa((prev) => [...prev, { q, a }]);
-            setBusy(false);
+            finish(() => {
+              setQa((prev) => [...prev, { q, a }]);
+              setDraft(null);
+              setBusy(false);
+            });
           },
           onError: (e) => {
-            setError(e.message);
-            setBusy(false);
+            finish(() => {
+              setError(e.message);
+              setDraft(null);
+              setBusy(false);
+            });
+          },
+          onCancelled: () => {
+            finish(() => {
+              if (a.trim()) setQa((prev) => [...prev, { q, a }]);
+              setDraft(null);
+              setBusy(false);
+            });
           },
         },
       );
+      if (settled || cancelRequestedRef.current || !mountedRef.current) cleanup();
+      else cancelRef.current = cleanup;
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
+      finish(() => {
+        setError(e instanceof Error ? e.message : String(e));
+        setDraft(null);
+        setBusy(false);
+      });
     }
+  };
+
+  const cancelAsk = () => {
+    cancelRequestedRef.current = true;
+    cancelRef.current?.();
   };
 
   const save = async () => {
@@ -150,6 +245,7 @@ export default function RequirementsPanel({
       setAdrContext('');
       setAdrDecision('');
       setAdrConsequences('');
+      setAddAdrOpen(false);
       const rows = await invoke<AdrRow[]>('adr_list', { run_id: runId });
       setAdrs(rows);
       onChanged();
@@ -159,7 +255,7 @@ export default function RequirementsPanel({
   };
 
   return (
-    <div className="bld-panel">
+    <div className="bld-req">
       <h3>Requirements &amp; architecture</h3>
 
       <div className="gf-label">Refine with the Supervisor</div>
@@ -169,6 +265,12 @@ export default function RequirementsPanel({
           <div className="a">{item.a}</div>
         </div>
       ))}
+      {draft && (
+        <div className="bld-qa">
+          <div className="q">Q: {draft.q}</div>
+          <div className="a">{draft.a || '…'}</div>
+        </div>
+      )}
       <div className="bld-form-row">
         <input
           className="gf-input"
@@ -179,33 +281,129 @@ export default function RequirementsPanel({
             if (e.key === 'Enter') void ask();
           }}
         />
-        <button className="gf-btn" disabled={busy} onClick={() => void ask()}>
-          {busy ? '…' : 'Ask'}
+        {busy ? (
+          <button type="button" className="gf-btn danger" onClick={cancelAsk}>
+            Cancel
+          </button>
+        ) : (
+          <button type="button" className="gf-btn" disabled={busy} onClick={() => void ask()}>
+            Ask
+          </button>
+        )}
+      </div>
+
+      <div className="bld-req-head">
+        <div className="gf-label">Requirements document</div>
+        <button
+          type="button"
+          className={`bld-chip bld-json-toggle ${editJson ? 'is-open' : ''}`}
+          onClick={() => setEditJson((open) => !open)}
+          aria-pressed={editJson}
+        >
+          {editJson ? 'Done editing JSON' : 'Edit JSON'}
         </button>
       </div>
 
-      <div className="gf-label">Requirements document (JSON)</div>
       {loadFailed && (
-        <div className="bld-error">Could not load saved requirements — showing a blank template. Saving will overwrite.</div>
+        <div className="bld-error">Could not load saved requirements — showing a blank template. Saving is disabled until the document loads.</div>
       )}
-      <textarea
-        className="gf-textarea"
-        style={{ width: '100%', minHeight: 140, fontFamily: 'var(--gf-mono)', fontSize: 12 }}
-        value={doc}
-        onChange={(e) => setDoc(e.target.value)}
-      />
-      <div className="bld-form-row" style={{ marginTop: 8 }}>
-        <button className="gf-btn" onClick={() => void save()}>
+
+      {editJson ? (
+        <textarea
+          className="gf-textarea bld-json-editor"
+          aria-label="Requirements document JSON"
+          value={doc}
+          onChange={(e) => setDoc(e.target.value)}
+        />
+      ) : parsedDoc ? (
+        <div className="bld-req-view">
+          <section className="bld-req-section">
+            <h4>Summary</h4>
+            <textarea
+              className="gf-textarea bld-req-summary"
+              placeholder="What is this app for?"
+              value={typeof parsedDoc.summary === 'string' ? parsedDoc.summary : ''}
+              onChange={(e) => updateDoc((next) => { next.summary = e.target.value; })}
+            />
+          </section>
+
+          {LIST_FIELDS.map((field) => {
+            const items = listValues(parsedDoc, field.key);
+            return (
+              <section key={field.key} className="bld-req-section">
+                <div className="bld-req-section-head">
+                  <h4>{field.label} ({items.length})</h4>
+                  <button
+                    type="button"
+                    className="bld-chip"
+                    onClick={() => updateDoc((next) => { next[field.key] = [...items, '']; })}
+                  >
+                    Add item
+                  </button>
+                </div>
+                {items.length === 0 ? (
+                  <div className="gf-muted bld-req-empty">No {field.label.toLowerCase()} yet.</div>
+                ) : (
+                  <ul className="bld-req-list">
+                    {items.map((item, index) => (
+                      <li key={index} className="bld-req-item">
+                        <span className="bld-req-bullet" aria-hidden="true" />
+                        <input
+                          className="gf-input bld-req-input"
+                          aria-label={`${field.label} item ${index + 1}`}
+                          value={item}
+                          placeholder={field.placeholder}
+                          onChange={(e) => {
+                            const nextItems = [...items];
+                            nextItems[index] = e.target.value;
+                            updateDoc((next) => { next[field.key] = nextItems; });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="bld-chip bld-remove-item"
+                          aria-label={`Remove ${field.label} item ${index + 1}`}
+                          onClick={() => updateDoc((next) => {
+                            next[field.key] = items.filter((_, i) => i !== index);
+                          })}
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="bld-error">
+          Requirements document is not valid JSON. Use Edit JSON to fix it.
+        </div>
+      )}
+
+      <div className="bld-form-row bld-req-actions">
+        <button type="button" className="gf-btn" onClick={() => void save()} disabled={loadFailed}>
           Save requirements
         </button>
-        <button className="gf-btn primary" onClick={() => void signoff()} disabled={approved}>
+        <button type="button" className="gf-btn primary" onClick={() => void signoff()} disabled={approved || loadFailed}>
           {approved ? 'Architecture signed off ✓' : 'Sign off architecture'}
         </button>
       </div>
 
-      <div className="gf-label" style={{ marginTop: 12 }}>
-        Architecture decision records ({adrs.length})
+      <div className="bld-adr-head">
+        <div className="gf-label">Architecture decision records ({adrs.length})</div>
+        <button
+          type="button"
+          className={`bld-chip bld-add-adr-btn ${addAdrOpen ? 'is-open' : ''}`}
+          onClick={() => setAddAdrOpen((open) => !open)}
+          aria-expanded={addAdrOpen}
+        >
+          {addAdrOpen ? 'Close ADR form' : 'Add ADR'}
+        </button>
       </div>
+
       {adrs.map((a) => (
         <div key={a.id} className="bld-adr">
           <h4>{a.title}</h4>
@@ -214,35 +412,47 @@ export default function RequirementsPanel({
           {a.consequences && <p><span className="lbl">Consequences: </span>{a.consequences}</p>}
         </div>
       ))}
-      <div className="bld-form-row">
-        <input
-          className="gf-input"
-          placeholder="ADR title"
-          value={adrTitle}
-          onChange={(e) => setAdrTitle(e.target.value)}
-        />
-        <input
-          className="gf-input"
-          placeholder="Context"
-          value={adrContext}
-          onChange={(e) => setAdrContext(e.target.value)}
-        />
-        <input
-          className="gf-input"
-          placeholder="Decision"
-          value={adrDecision}
-          onChange={(e) => setAdrDecision(e.target.value)}
-        />
-        <input
-          className="gf-input"
-          placeholder="Consequences"
-          value={adrConsequences}
-          onChange={(e) => setAdrConsequences(e.target.value)}
-        />
-        <button className="gf-btn" onClick={() => void addAdr()}>
-          Add ADR
-        </button>
-      </div>
+
+      {addAdrOpen && (
+        <div className="bld-adr-form">
+          <div className="bld-form-row">
+            <input
+              className="gf-input"
+              placeholder="ADR title"
+              value={adrTitle}
+              onChange={(e) => setAdrTitle(e.target.value)}
+            />
+          </div>
+          <div className="bld-form-row">
+            <input
+              className="gf-input"
+              placeholder="Context"
+              value={adrContext}
+              onChange={(e) => setAdrContext(e.target.value)}
+            />
+            <input
+              className="gf-input"
+              placeholder="Decision"
+              value={adrDecision}
+              onChange={(e) => setAdrDecision(e.target.value)}
+            />
+            <input
+              className="gf-input"
+              placeholder="Consequences"
+              value={adrConsequences}
+              onChange={(e) => setAdrConsequences(e.target.value)}
+            />
+          </div>
+          <div className="bld-form-row">
+            <button type="button" className="gf-btn" onClick={() => void addAdr()} disabled={!adrTitle.trim()}>
+              Save ADR
+            </button>
+            <button type="button" className="gf-btn" onClick={() => setAddAdrOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && <div className="bld-error">{error}</div>}
     </div>

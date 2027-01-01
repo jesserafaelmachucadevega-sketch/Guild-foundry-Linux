@@ -77,13 +77,7 @@ fn tool_score(op: &str, tool_name: &str) -> i32 {
                 0
             }
         }
-        "search" => {
-            if n.contains("search") {
-                3
-            } else {
-                0
-            }
-        }
+        "search" => i32::from(n.contains("search")) * 3,
         _ => 0,
     }
 }
@@ -142,7 +136,7 @@ fn candidates(app: &tauri::AppHandle, drive_id: &str, op: &str) -> Result<Vec<Ca
             }
         }
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score));
+    out.sort_by_key(|a| std::cmp::Reverse(a.score));
     Ok(out)
 }
 

@@ -75,8 +75,13 @@ const REMOTE_PRESETS: Array<{ name: string; url: string; auth: McpAuthType }> = 
 
 const STDIO_PRESETS = [
   { name: 'Playwright Browser (Official)', command: 'npx', args: ['-y', '@playwright/mcp@latest'] },
-  { name: 'Memory (Official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] },
+  { name: 'Context7 Docs (stdio)', command: 'npx', args: ['-y', '@upstash/context7-mcp@latest'] },
+  { name: 'DBHub SQL (Postgres/MySQL/SQLite)', command: 'npx', args: ['-y', '@bytebase/dbhub', '--dsn', 'sqlite:///path/to/db.sqlite'] },
   { name: 'Sequential Thinking (Official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking'] },
+  { name: 'Knowledge Graph Memory (Official)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] },
+  { name: 'Brave Web Search', command: 'npx', args: ['-y', '@brave/brave-search-mcp-server'] },
+  { name: 'Tavily Deep Search', command: 'npx', args: ['-y', 'tavily-mcp@latest'] },
+  { name: 'Firecrawl Web Scraper', command: 'npx', args: ['-y', 'firecrawl-mcp'] },
   { name: 'Filesystem (pick folder!)', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/path/to/your/project'] },
 ];
 

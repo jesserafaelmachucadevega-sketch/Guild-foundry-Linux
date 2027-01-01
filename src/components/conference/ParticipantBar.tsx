@@ -6,6 +6,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { invoke, DesktopCapabilityRequired } from '../../lib/api';
+import { useUiMode } from '../../lib/uiMode';
 import {
   getProviders,
   listModels,
@@ -46,12 +47,6 @@ export interface ParticipantConfig {
 const ROLES: DebateRole[] = ['proposer', 'critic', 'judge', 'observer'];
 const SCOPES: MemoryScope[] = ['conversation', 'model', 'agent', 'project', 'workspace', 'global'];
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high'];
-const TOOL_KEYS: Array<{ key: keyof ToolPermissions; label: string }> = [
-  { key: 'web', label: 'Web' },
-  { key: 'filesystem', label: 'Filesystem' },
-  { key: 'shell', label: 'Shell' },
-  { key: 'mcp', label: 'MCP' },
-];
 
 interface ParticipantBarProps {
   participants: ParticipantConfig[];
@@ -70,10 +65,16 @@ export function ParticipantBar({
   onToast,
   disabled = false,
 }: ParticipantBarProps): React.ReactElement {
-  const [open, setOpen] = useState(true);
+  const [uiMode] = useUiMode();
+  const [open, setOpen] = useState(uiMode === 'pro');
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [modelCache, setModelCache] = useState<Record<string, ModelInfo[]>>({});
   const [promptDefaults, setPromptDefaults] = useState<Record<string, string>>({});
+  const [autoFilling, setAutoFilling] = useState(false);
+
+  useEffect(() => {
+    setOpen(uiMode === 'pro');
+  }, [uiMode]);
 
   // Provider catalog (Phase 2 owns the Rust side; tolerate absence until then).
   useEffect(() => {
@@ -141,20 +142,80 @@ export function ParticipantBar({
     }
   };
 
+  const autoFillModels = async (): Promise<void> => {
+    const connected = providers.filter((p) => p.status === 'connected');
+    const pool = connected.length > 0 ? connected : providers;
+    if (pool.length === 0) {
+      onToast('Connect at least one AI provider in AI Models first');
+      return;
+    }
+    setAutoFilling(true);
+    try {
+      const choices: Array<{ providerId: string; modelId: string; modelName: string }> = [];
+      for (const prov of pool) {
+        const ms = modelCache[prov.id] ?? (await listModels(prov.id).catch(() => []));
+        if (!modelCache[prov.id]) {
+          setModelCache((c) => ({ ...c, [prov.id]: ms ?? [] }));
+        }
+        for (const m of (ms ?? []).slice(0, 4)) {
+          choices.push({ providerId: prov.id, modelId: m.model_id, modelName: m.name || m.model_id });
+        }
+      }
+      if (choices.length === 0) {
+        onToast('No models found yet — refresh your providers in AI Models');
+        return;
+      }
+      participants.forEach((p, idx) => {
+        const pick = choices[idx % choices.length];
+        onChange(p.slot, {
+          providerId: pick.providerId,
+          modelId: pick.modelId,
+          modelName: pick.modelName,
+        });
+      });
+      onToast(`Auto-filled ${participants.length} model slot(s)`);
+    } finally {
+      setAutoFilling(false);
+    }
+  };
+
   return (
     <div className="gf-participant-bar">
-      <div className="gf-row" style={{ justifyContent: 'space-between', padding: '6px 8px' }}>
-        <button className="gf-btn" onClick={() => setOpen((o) => !o)}>
-          {open ? '▾' : '▸'} Participants ({participants.length})
-        </button>
-        <button
-          className="gf-btn"
-          disabled={disabled || participants.length >= 4}
-          onClick={onAdd}
-          title="Add a model (up to 4)"
-        >
-          + Add model
-        </button>
+      <div className="gf-row" style={{ justifyContent: 'space-between', padding: '6px 10px', flexWrap: 'wrap', gap: 6 }}>
+        <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button className="gf-btn gf-btn-sm" onClick={() => setOpen((o) => !o)}>
+            {open ? '▾ Hide setup' : '▸ Customize models'}
+          </button>
+          {participants.map((p) => (
+            <button
+              key={p.slot}
+              className="gf-badge"
+              style={{ cursor: 'pointer', border: '1px solid var(--gf-border)' }}
+              onClick={() => setOpen(true)}
+              title="Click to change this model"
+            >
+              M{p.slot + 1}: {p.modelName || 'Pick model'}
+            </button>
+          ))}
+        </div>
+        <div className="gf-row" style={{ gap: 6 }}>
+          <button
+            className="gf-btn gf-btn-sm"
+            disabled={disabled || autoFilling}
+            onClick={() => void autoFillModels()}
+            title="Automatically assign models from your connected providers"
+          >
+            {autoFilling ? 'Filling…' : 'Auto-fill models'}
+          </button>
+          <button
+            className="gf-btn gf-btn-sm"
+            disabled={disabled || participants.length >= 4}
+            onClick={onAdd}
+            title="Add a model (up to 4)"
+          >
+            + Add model
+          </button>
+        </div>
       </div>
       {open && (
         <div className="gf-participant-grid">
@@ -283,26 +344,6 @@ export function ParticipantBar({
                       style={{ width: '100%' }}
                     />
                   </div>
-                </div>
-
-                <span className="gf-label">Tool permissions</span>
-                <div className="gf-muted" style={{ fontSize: 11, marginBottom: 4 }}>
-                  Advisory for debate prompts — not enforced on tool execution.
-                </div>
-                <div className="gf-row" style={{ gap: 10, flexWrap: 'wrap' }}>
-                  {TOOL_KEYS.map(({ key, label }) => (
-                    <label key={key} className="gf-row" style={{ gap: 4, fontSize: 12 }}>
-                      <input
-                        type="checkbox"
-                        disabled={disabled}
-                        checked={p.tools[key]}
-                        onChange={() =>
-                          onChange(p.slot, { tools: { ...p.tools, [key]: !p.tools[key] } })
-                        }
-                      />
-                      {label}
-                    </label>
-                  ))}
                 </div>
 
                 <span className="gf-label">System prompt</span>

@@ -683,7 +683,7 @@ pub fn gcal_clear_client(app: tauri::AppHandle) -> Result<(), String> {
     cancel_pending_connect();
     let _ = crate::secrets::secret_delete(app.clone(), REFRESH_KEY.to_string());
     let _ = crate::secrets::secret_delete(app.clone(), SECRET_KEY.to_string());
-    let _ = crate::settings::settings_set(app, CLIENT_ID_KEY.to_string(), json!(""));
+    let _ = crate::settings::settings_set(app, SETTINGS_KEY.to_string(), json!({}));
     if let Ok(mut slot) = access_slot().lock() {
         *slot = None;
     }

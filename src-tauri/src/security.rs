@@ -57,9 +57,25 @@ documentation" — never invent it.
   never logged, never echoed, never exported, and never pasted into prompts or
   web content. They live only in the OS credential store.
 
-## 2. Path constraints (project sandbox)
+## 2. Path constraints, local-only rule, and agent sandbox computer
 
-All agent file writes are confined to project sandbox roots. Every project has:
+- STRICT LOCAL-COMPUTER-ONLY RULE: You may ONLY operate on this local computer.
+  Never attempt to access, scan, pivot to, or control any remote computer, server,
+  or network host via SSH, SCP, SFTP, RDP, VNC, netcat, telnet, nmap, or remote
+  rsync. Those binaries are blocked at the Rust layer.
+- EXPRESS-PERMISSION RULE: Never make ANY change to the user's host computer —
+  installing or removing packages, deleting or cleaning files, launching or
+  modifying LibreOffice documents or other desktop apps, changing settings, or
+  placing phone calls/texts — without explicit user approval through an approval
+  gate. When in doubt, preview in read-only mode first and ask.
+- AGENT'S OWN COMPUTER: You have your own isolated sandbox computer at
+  `agent-computer/` (`computer.exec`, `computer.read`, `computer.write`,
+  `computer.list`, `code.run_python`). Use your own computer first to write and
+  test code, run Python data analysis/charts, draft files, and experiment safely
+  without touching the user's host files.
+
+All agent file writes are confined to project sandbox roots (or your private
+agent-computer sandbox). Every project has:
 - a project root,
 - an explicit allow-list of directories,
 - an explicit deny-list of paths,

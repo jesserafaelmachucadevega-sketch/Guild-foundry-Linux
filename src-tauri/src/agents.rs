@@ -10,13 +10,15 @@
 // `builder_transitions`, `approvals`, `requirements`, `adrs` tables plus
 // `state`/`mode`/`goal` columns on `runs` via an idempotent migration.
 //
-// NOTE (not verified): this file was written without a Rust toolchain on the
-// machine — it has NOT been compiled. See .integration/phase-5.md.
+// The SQLite connection is opened and migrated once during app setup and
+// stored in Tauri managed state (`AgentDb`); commands reuse that connection
+// instead of reopening and migrating the database on every invocation.
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::{Mutex, MutexGuard};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -83,10 +85,19 @@ CREATE TABLE IF NOT EXISTS adrs (
 CREATE INDEX IF NOT EXISTS idx_adrs_run ON adrs(run_id);
 "#;
 
-fn db_conn(app: &AppHandle) -> Result<Connection, String> {
+/// App-wide SQLite connection for the builder store, managed by Tauri.
+pub struct AgentDb {
+    conn: Mutex<Connection>,
+}
+
+/// Open and migrate the builder database once during app setup and register it
+/// in Tauri managed state.
+pub fn init_agent_db(app: &AppHandle) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let conn = Connection::open(dir.join("guild-foundry-ai.db")).map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
     conn.execute_batch(MIGRATION_PHASE5)
         .map_err(|e| e.to_string())?;
     // Reuse the Phase 1 `runs` table; add builder columns idempotently.
@@ -109,7 +120,17 @@ fn db_conn(app: &AppHandle) -> Result<Connection, String> {
             conn.execute(ddl, []).map_err(|e| e.to_string())?;
         }
     }
-    Ok(conn)
+    app.manage(AgentDb {
+        conn: Mutex::new(conn),
+    });
+    Ok(())
+}
+
+fn lock_conn(state: &AgentDb) -> Result<MutexGuard<'_, Connection>, String> {
+    state
+        .conn
+        .lock()
+        .map_err(|_| "agent database lock poisoned".to_string())
 }
 
 fn now() -> String {
@@ -183,9 +204,9 @@ fn agent_roster() -> Vec<AgentInfo> {
 /// List the six builder agents with role descriptions and prompt keys.
 /// Also seeds the Phase 1 `agents` table so other phases can reference them.
 #[tauri::command]
-pub fn agent_list(app: AppHandle) -> Result<Vec<AgentInfo>, String> {
+pub fn agent_list(state: State<'_, AgentDb>) -> Result<Vec<AgentInfo>, String> {
     let roster = agent_roster();
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     let ts = now();
     for a in &roster {
         conn.execute(
@@ -283,13 +304,13 @@ pub struct RunSummary {
 
 /// Start a builder run. Returns the run id. Always begins in DISCOVERY.
 #[tauri::command]
-pub fn run_start(app: AppHandle, goal: String, mode: String) -> Result<String, String> {
+pub fn run_start(state: State<'_, AgentDb>, goal: String, mode: String) -> Result<String, String> {
     validate_mode(&mode)?;
     let goal = goal.trim().to_string();
     if goal.is_empty() {
         return Err("goal must not be empty".to_string());
     }
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     let run_id = new_id();
     conn.execute(
         "INSERT INTO runs (id, kind, goal, mode, state, status, started_at, summary)
@@ -358,15 +379,15 @@ fn run_row_to_summary(conn: &Connection, run_id: &str) -> Result<RunSummary, Str
 
 /// Current run state plus task counts and pending approvals.
 #[tauri::command(rename_all = "snake_case")]
-pub fn run_status(app: AppHandle, run_id: String) -> Result<RunSummary, String> {
-    let conn = db_conn(&app)?;
+pub fn run_status(state: State<'_, AgentDb>, run_id: String) -> Result<RunSummary, String> {
+    let conn = lock_conn(&state)?;
     run_row_to_summary(&conn, &run_id)
 }
 
 /// Stop a run. No further transitions or task updates are accepted afterwards.
 #[tauri::command(rename_all = "snake_case")]
-pub fn run_cancel(app: AppHandle, run_id: String) -> Result<(), String> {
-    let conn = db_conn(&app)?;
+pub fn run_cancel(state: State<'_, AgentDb>, run_id: String) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
     let status: String = conn
         .query_row("SELECT status FROM runs WHERE id = ?1", params![run_id], |row| {
             row.get(0)
@@ -387,7 +408,7 @@ pub fn run_cancel(app: AppHandle, run_id: String) -> Result<(), String> {
 /// transition is recorded with a timestamp.
 #[tauri::command(rename_all = "snake_case")]
 pub fn run_transition(
-    app: AppHandle,
+    state: State<'_, AgentDb>,
     run_id: String,
     to_state: String,
     note: Option<String>,
@@ -395,7 +416,7 @@ pub fn run_transition(
     if !BUILDER_STATES.contains(&to_state.as_str()) {
         return Err(format!("unknown builder state '{}'", to_state));
     }
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     let (state, status): (String, String) = conn
         .query_row(
             "SELECT state, status FROM runs WHERE id = ?1",
@@ -440,8 +461,8 @@ pub fn run_transition(
 /// Runs that were still `running` when the app last exited — recoverable after
 /// restart. The frontend resumes the orchestration loop from the stored state.
 #[tauri::command]
-pub fn run_recover(app: AppHandle) -> Result<Vec<RunSummary>, String> {
-    let conn = db_conn(&app)?;
+pub fn run_recover(state: State<'_, AgentDb>) -> Result<Vec<RunSummary>, String> {
+    let conn = lock_conn(&state)?;
     let mut stmt = conn
         .prepare("SELECT id FROM runs WHERE kind = 'builder' AND status = 'running' ORDER BY started_at DESC")
         .map_err(|e| e.to_string())?;
@@ -459,8 +480,8 @@ pub fn run_recover(app: AppHandle) -> Result<Vec<RunSummary>, String> {
 
 /// Transition log for a run (audit trail).
 #[tauri::command(rename_all = "snake_case")]
-pub fn run_transitions(app: AppHandle, run_id: String) -> Result<Vec<TransitionRow>, String> {
-    let conn = db_conn(&app)?;
+pub fn run_transitions(state: State<'_, AgentDb>, run_id: String) -> Result<Vec<TransitionRow>, String> {
+    let conn = lock_conn(&state)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, from_state, to_state, note, at FROM builder_transitions
@@ -484,8 +505,8 @@ pub fn run_transitions(app: AppHandle, run_id: String) -> Result<Vec<TransitionR
 
 /// Recent builder runs, newest first.
 #[tauri::command]
-pub fn run_history_list(app: AppHandle, limit: Option<i64>) -> Result<Vec<RunSummary>, String> {
-    let conn = db_conn(&app)?;
+pub fn run_history_list(state: State<'_, AgentDb>, limit: Option<i64>) -> Result<Vec<RunSummary>, String> {
+    let conn = lock_conn(&state)?;
     let limit = limit.unwrap_or(50).clamp(1, 200);
     let mut stmt = conn
         .prepare("SELECT id FROM runs WHERE kind = 'builder' ORDER BY started_at DESC LIMIT ?1")
@@ -540,8 +561,9 @@ fn assert_run_open(conn: &Connection, run_id: &str) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn agent_task_create(
-    app: AppHandle,
+    state: State<'_, AgentDb>,
     run_id: String,
     agent: String,
     title: String,
@@ -550,7 +572,7 @@ pub fn agent_task_create(
     dependencies: Option<String>,
     inputs: Option<String>,
 ) -> Result<String, String> {
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     assert_run_open(&conn, &run_id)?;
     let valid_agents = ["supervisor", "architect", "frontend", "backend", "qa", "security"];
     if !valid_agents.contains(&agent.as_str()) {
@@ -578,9 +600,23 @@ pub fn agent_task_create(
     Ok(task_id)
 }
 
+/// Append one timestamped error entry to the JSON-array `tasks.errors` column,
+/// tolerating legacy plain-text values instead of concatenating a stray `[]`.
+fn append_task_error(existing: &str, at: &str, message: String) -> Result<String, String> {
+    let mut entries: Vec<serde_json::Value> = match serde_json::from_str::<serde_json::Value>(existing) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(serde_json::Value::Null) => Vec::new(),
+        Ok(other) => vec![other],
+        Err(_) if existing.trim().is_empty() => Vec::new(),
+        Err(_) => vec![serde_json::Value::String(existing.to_string())],
+    };
+    entries.push(serde_json::json!({ "at": at, "message": message }));
+    serde_json::to_string(&entries).map_err(|e| e.to_string())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn agent_task_update(
-    app: AppHandle,
+    state: State<'_, AgentDb>,
     task_id: String,
     status: Option<String>,
     outputs: Option<String>,
@@ -588,11 +624,13 @@ pub fn agent_task_update(
     tool_calls: Option<String>,
     error: Option<String>,
 ) -> Result<(), String> {
-    let conn = db_conn(&app)?;
-    let run_id: String = conn
-        .query_row("SELECT run_id FROM tasks WHERE id = ?1", params![task_id], |row| {
-            row.get(0)
-        })
+    let conn = lock_conn(&state)?;
+    let (run_id, current_errors): (String, String) = conn
+        .query_row(
+            "SELECT run_id, errors FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(|_| format!("task not found: {}", task_id))?;
     assert_run_open(&conn, &run_id)?;
     if let Some(s) = &status {
@@ -602,14 +640,17 @@ pub fn agent_task_update(
         }
     }
     let ts = now();
+    let error_json = match error {
+        Some(e) => Some(append_task_error(&current_errors, &ts, e)?),
+        None => None,
+    };
     conn.execute(
         "UPDATE tasks SET
             status = COALESCE(?2, status),
             outputs = COALESCE(?3, outputs),
             artifacts = COALESCE(?4, artifacts),
             tool_calls = COALESCE(?5, tool_calls),
-            errors = CASE WHEN ?6 IS NOT NULL
-                          THEN errors || ?6 ELSE errors END,
+            errors = COALESCE(?6, errors),
             started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?7 ELSE started_at END,
             ended_at = CASE WHEN ?2 IN ('done','failed','skipped') THEN ?7 ELSE ended_at END,
             updated_at = ?7
@@ -620,7 +661,7 @@ pub fn agent_task_update(
             outputs,
             artifacts,
             tool_calls,
-            error.map(|e| format!("[{}] {}\n", ts, e)),
+            error_json,
             ts
         ],
     )
@@ -629,8 +670,8 @@ pub fn agent_task_update(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn agent_task_get(app: AppHandle, task_id: String) -> Result<TaskRow, String> {
-    let conn = db_conn(&app)?;
+pub fn agent_task_get(state: State<'_, AgentDb>, task_id: String) -> Result<TaskRow, String> {
+    let conn = lock_conn(&state)?;
     task_row_by_id(&conn, &task_id)
 }
 
@@ -656,8 +697,8 @@ fn task_row_by_id(conn: &Connection, task_id: &str) -> Result<TaskRow, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn agent_task_list(app: AppHandle, run_id: String) -> Result<Vec<TaskRow>, String> {
-    let conn = db_conn(&app)?;
+pub fn agent_task_list(state: State<'_, AgentDb>, run_id: String) -> Result<Vec<TaskRow>, String> {
+    let conn = lock_conn(&state)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, run_id, parent_id, agent, title, priority, status, dependencies,
@@ -711,23 +752,27 @@ const HIGH_RISK_KINDS: [&str; 6] = [
 ];
 
 /// Whether an approval gate of `kind` fires under `mode`.
-/// SAFE: every gate fires. ASSISTED: high-risk gates fire.
-/// AUTONOMOUS: only credentials / pushes / releases fire.
-/// Workflow kinds ('architecture', 'plan') always require a human decision.
+/// SAFE: every gate fires. ASSISTED: high-risk gates plus workflow sign-offs
+/// ('architecture', 'plan') fire. AUTONOMOUS: only credentials / pushes /
+/// releases fire, so architecture and plan sign-offs proceed without a gate.
+fn approval_gate_fires(kind: &str, mode: &str) -> bool {
+    match mode {
+        "SAFE" => true,
+        "ASSISTED" => {
+            HIGH_RISK_KINDS.contains(&kind) || matches!(kind, "architecture" | "plan")
+        }
+        "AUTONOMOUS" => matches!(kind, "credentials" | "pushes" | "releases"),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 pub fn approval_gate_check(kind: String, mode: String) -> Result<bool, String> {
     validate_mode(&mode)?;
-    if kind == "architecture" || kind == "plan" {
-        return Ok(true);
-    }
-    if !GATE_KINDS.contains(&kind.as_str()) {
+    if !GATE_KINDS.contains(&kind.as_str()) && !matches!(kind.as_str(), "architecture" | "plan") {
         return Err(format!("unknown approval kind '{}'", kind));
     }
-    Ok(match mode {
-        m if m == "SAFE" => true,
-        m if m == "ASSISTED" => HIGH_RISK_KINDS.contains(&kind.as_str()),
-        _ => matches!(kind.as_str(), "credentials" | "pushes" | "releases"),
-    })
+    Ok(approval_gate_fires(&kind, &mode))
 }
 
 #[derive(Clone, Serialize)]
@@ -745,12 +790,13 @@ pub struct ApprovalPayload {
 #[tauri::command(rename_all = "snake_case")]
 pub fn approval_request(
     app: AppHandle,
+    state: State<'_, AgentDb>,
     run_id: String,
     kind: String,
     summary: String,
     payload_json: Option<String>,
 ) -> Result<String, String> {
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     assert_run_open(&conn, &run_id)?;
     let approval_id = new_id();
     let requested_at = now();
@@ -795,6 +841,7 @@ pub struct ApprovalRow {
 #[tauri::command(rename_all = "snake_case")]
 pub fn approval_resolve(
     app: AppHandle,
+    state: State<'_, AgentDb>,
     approval_id: String,
     decision: String,
     reason: Option<String>,
@@ -802,7 +849,7 @@ pub fn approval_resolve(
     if decision != "approved" && decision != "denied" {
         return Err("decision must be 'approved' or 'denied'".to_string());
     }
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     let status: String = conn
         .query_row(
             "SELECT status FROM approvals WHERE id = ?1",
@@ -827,8 +874,8 @@ pub fn approval_resolve(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn approval_list(app: AppHandle, run_id: String) -> Result<Vec<ApprovalRow>, String> {
-    let conn = db_conn(&app)?;
+pub fn approval_list(state: State<'_, AgentDb>, run_id: String) -> Result<Vec<ApprovalRow>, String> {
+    let conn = lock_conn(&state)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, run_id, kind, summary, payload_json, status, decision, reason,
@@ -863,8 +910,8 @@ pub struct RequirementsDoc {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn requirements_get(app: AppHandle, run_id: String) -> Result<RequirementsDoc, String> {
-    let conn = db_conn(&app)?;
+pub fn requirements_get(state: State<'_, AgentDb>, run_id: String) -> Result<RequirementsDoc, String> {
+    let conn = lock_conn(&state)?;
     conn.query_row(
         "SELECT run_id, doc_json, architecture_approved, updated_at FROM requirements WHERE run_id = ?1",
         params![run_id],
@@ -882,11 +929,11 @@ pub fn requirements_get(app: AppHandle, run_id: String) -> Result<RequirementsDo
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn requirements_upsert(
-    app: AppHandle,
+    state: State<'_, AgentDb>,
     run_id: String,
     doc_json: String,
 ) -> Result<(), String> {
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     assert_run_open(&conn, &run_id)?;
     // Reject obviously invalid JSON so downstream consumers can parse safely.
     let _: serde_json::Value =
@@ -906,8 +953,8 @@ pub fn requirements_upsert(
 /// Record the human architecture sign-off (used by the RequirementsPanel and
 /// the orchestration loop before leaving ARCHITECTURE).
 #[tauri::command(rename_all = "snake_case")]
-pub fn requirements_signoff(app: AppHandle, run_id: String) -> Result<(), String> {
-    let conn = db_conn(&app)?;
+pub fn requirements_signoff(state: State<'_, AgentDb>, run_id: String) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
     assert_run_open(&conn, &run_id)?;
     let changed = conn
         .execute(
@@ -934,14 +981,14 @@ pub struct AdrRow {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn adr_create(
-    app: AppHandle,
+    state: State<'_, AgentDb>,
     run_id: String,
     title: String,
     context: Option<String>,
     decision: Option<String>,
     consequences: Option<String>,
 ) -> Result<String, String> {
-    let conn = db_conn(&app)?;
+    let conn = lock_conn(&state)?;
     assert_run_open(&conn, &run_id)?;
     let id = new_id();
     conn.execute(
@@ -960,8 +1007,8 @@ pub fn adr_create(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn adr_list(app: AppHandle, run_id: String) -> Result<Vec<AdrRow>, String> {
-    let conn = db_conn(&app)?;
+pub fn adr_list(state: State<'_, AgentDb>, run_id: String) -> Result<Vec<AdrRow>, String> {
+    let conn = lock_conn(&state)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, run_id, title, context, decision, consequences, created_at
@@ -979,4 +1026,80 @@ pub fn adr_list(app: AppHandle, run_id: String) -> Result<Vec<AdrRow>, String> {
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autonomous_gate_matches_mode_policy() {
+        for kind in ["architecture", "plan", "deletes", "privileged_commands", "destructive_commands"] {
+            assert_eq!(
+                approval_gate_check(kind.to_string(), "AUTONOMOUS".to_string()),
+                Ok(false),
+                "AUTONOMOUS must not prompt for {kind}"
+            );
+        }
+        for kind in ["credentials", "pushes", "releases"] {
+            assert_eq!(
+                approval_gate_check(kind.to_string(), "AUTONOMOUS".to_string()),
+                Ok(true),
+                "AUTONOMOUS must still prompt for {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_and_assisted_gate_policies_are_preserved() {
+        for kind in ["architecture", "plan", "deletes", "credentials"] {
+            assert_eq!(
+                approval_gate_check(kind.to_string(), "SAFE".to_string()),
+                Ok(true),
+                "SAFE must prompt for {kind}"
+            );
+        }
+        for kind in ["architecture", "plan", "deletes", "credentials", "releases"] {
+            assert_eq!(
+                approval_gate_check(kind.to_string(), "ASSISTED".to_string()),
+                Ok(true),
+                "ASSISTED must prompt for high-risk/workflow gate {kind}"
+            );
+        }
+        assert_eq!(
+            approval_gate_check("system_packages".to_string(), "ASSISTED".to_string()),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn approval_gate_check_rejects_unknown_kinds_and_modes() {
+        assert!(approval_gate_check("not_a_gate".to_string(), "SAFE".to_string()).is_err());
+        assert!(approval_gate_check("architecture".to_string(), "YOLO".to_string()).is_err());
+    }
+
+    #[test]
+    fn task_errors_append_as_clean_json_array() {
+        let first = append_task_error("[]", "2027-01-01T00:00:00Z", "boom".into()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let entries = parsed.as_array().expect("errors must be a JSON array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"], "boom");
+        assert_eq!(entries[0]["at"], "2027-01-01T00:00:00Z");
+        assert!(!first.starts_with("[]["));
+
+        let second = append_task_error(&first, "2027-01-01T00:00:01Z", "again".into()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_task_errors_are_preserved_not_prefixed() {
+        let migrated = append_task_error("[][2026-01-01] old\n", "2027-01-01T00:00:00Z", "new".into()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&migrated).unwrap();
+        let entries = parsed.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], "[][2026-01-01] old\n");
+        assert_eq!(entries[1]["message"], "new");
+    }
 }

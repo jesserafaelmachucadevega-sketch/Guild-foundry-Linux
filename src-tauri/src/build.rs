@@ -133,7 +133,8 @@ fn db_conn() -> Result<rusqlite::Connection, String> {
 
 /// Snapshot of tracked build workers for the Diagnostics dashboard.
 pub(crate) fn active_workers_summary() -> Vec<serde_json::Value> {
-    let Ok(guard) = registry().lock() else {
+    let reg = registry();
+    let Ok(guard) = reg.lock() else {
         return Vec::new();
     };
     guard

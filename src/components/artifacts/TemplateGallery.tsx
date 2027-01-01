@@ -4,6 +4,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { invoke } from '../../lib/api';
+import { pickFolder } from '../../lib/dialog';
 
 interface TemplateMeta {
   id: string;
@@ -75,13 +76,24 @@ export function TemplateGallery({ onToast }: { onToast: (t: string) => void }): 
 
       <div className="gf-build-controls">
         <label className="gf-field">
-          <span className="gf-label">Destination root</span>
-          <input
-            className="gf-input"
-            value={destRoot}
-            onChange={(e) => setDestRoot(e.target.value)}
-            placeholder="/path/to/projects"
-          />
+          <span className="gf-label">Destination folder</span>
+          <div className="gf-row" style={{ gap: 6 }}>
+            <input
+              className="gf-input gf-grow"
+              value={destRoot}
+              onChange={(e) => setDestRoot(e.target.value)}
+              placeholder="/path/to/projects"
+            />
+            <button
+              className="gf-btn gf-btn-sm"
+              onClick={async () => {
+                const dir = await pickFolder('Choose destination folder for new project');
+                if (dir) setDestRoot(dir);
+              }}
+            >
+              Browse…
+            </button>
+          </div>
         </label>
         <label className="gf-field" style={{ minWidth: 160 }}>
           <span className="gf-label">App name</span>

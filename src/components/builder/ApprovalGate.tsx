@@ -14,13 +14,17 @@ export default function ApprovalGate({ runId }: { runId?: string }) {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [minimized, setMinimized] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     const add = (ev: ApprovalEvent) =>
       setPending((p) => (p.some((x) => x.approval_id === ev.approval_id) ? p : [...p, ev]));
+    setPending((prev) => (runId ? prev.filter((x) => x.run_id === runId) : []));
+    setMinimized(false);
     void listen<ApprovalEvent>('agent://approval', (event) => {
+      if (event.payload.run_id !== runId) return;
       add(event.payload);
     }).then((u) => {
       if (cancelled) u();
@@ -52,9 +56,37 @@ export default function ApprovalGate({ runId }: { runId?: string }) {
     };
   }, [runId]);
 
+  useEffect(() => {
+    if (pending.length === 0 || minimized) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMinimized(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pending.length, minimized]);
+
   if (pending.length === 0) return null;
   const current = pending[0];
   if (!current) return null;
+
+  if (minimized) {
+    return (
+      <div className="bld-approval-minimized">
+        <button
+          type="button"
+          className="gf-btn gf-btn-sm bld-approval-restore"
+          onClick={() => setMinimized(false)}
+          title="Open approval request (Escape minimizes)"
+        >
+          Approval waiting: {current.kind.replace(/_/g, ' ')}
+          {pending.length > 1 ? ` (+${pending.length - 1})` : ''} — Review
+        </button>
+      </div>
+    );
+  }
 
   const resolve = async (decision: 'approved' | 'denied') => {
     setBusy(true);
@@ -71,6 +103,7 @@ export default function ApprovalGate({ runId }: { runId?: string }) {
       });
       setPending((p) => p.slice(1));
       setReason('');
+      if (pending.length <= 1) setMinimized(false);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -100,6 +133,7 @@ export default function ApprovalGate({ runId }: { runId?: string }) {
         <div className="gf-muted" style={{ fontSize: 11, marginBottom: 8 }}>
           requested {current.requested_at}
           {pending.length > 1 && ` · ${pending.length - 1} more waiting`}
+          {' · Esc to minimize'}
         </div>
         <input
           className="gf-input"
@@ -110,6 +144,9 @@ export default function ApprovalGate({ runId }: { runId?: string }) {
         />
         {error && <div className="bld-error">{error}</div>}
         <div className="gf-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+          <button className="gf-btn" disabled={busy} onClick={() => setMinimized(true)}>
+            Minimize
+          </button>
           <button className="gf-btn danger" disabled={busy} onClick={() => void resolve('denied')}>
             Deny
           </button>

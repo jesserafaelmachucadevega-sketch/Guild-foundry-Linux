@@ -5,6 +5,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke, isDesktop } from '../../lib/api';
+import { pickFolder } from '../../lib/dialog';
 import { audit } from '../../lib/audit';
 
 interface BuildStatus {
@@ -227,12 +228,23 @@ export function BuildPanel({ onToast }: { onToast: (t: string) => void }): React
       <div className="gf-build-controls">
         <label className="gf-field">
           <span className="gf-label">Project root</span>
-          <input
-            className="gf-input"
-            value={projectRoot}
-            onChange={(e) => setProjectRoot(e.target.value)}
-            placeholder="/path/to/project"
-          />
+          <div className="gf-row" style={{ gap: 6 }}>
+            <input
+              className="gf-input gf-grow"
+              value={projectRoot}
+              onChange={(e) => setProjectRoot(e.target.value)}
+              placeholder="/path/to/project"
+            />
+            <button
+              className="gf-btn gf-btn-sm"
+              onClick={async () => {
+                const dir = await pickFolder('Choose project directory');
+                if (dir) setProjectRoot(dir);
+              }}
+            >
+              Browse…
+            </button>
+          </div>
         </label>
         <label className="gf-field" style={{ minWidth: 120 }}>
           <span className="gf-label">Target</span>

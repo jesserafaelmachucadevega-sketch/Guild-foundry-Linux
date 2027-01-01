@@ -26,6 +26,7 @@ interface DebateControlsProps {
   roundIndex: number;
   topic: string;
   onTopicChange: (t: string) => void;
+  onQuickAskAll?: () => void;
   onStart: () => void;
   onPauseToggle: () => void;
   onStop: () => void;
@@ -59,43 +60,65 @@ export function DebateControls(props: DebateControlsProps): React.ReactElement {
         <input
           className="gf-input"
           style={{ flex: 1, minWidth: 200 }}
-          placeholder="Debate topic…"
+          placeholder="Ask all models a question, or enter a debate topic…"
           value={props.topic}
           disabled={active}
           onChange={(e) => props.onTopicChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !active && props.topic.trim()) {
+              if (props.onQuickAskAll) props.onQuickAskAll();
+              else props.onStart();
+            }
+          }}
         />
+        {props.onQuickAskAll && (
+          <button
+            className="gf-btn primary"
+            disabled={active || !props.topic.trim() || props.participantCount < 1}
+            onClick={props.onQuickAskAll}
+            title="Ask all selected models side by side right now"
+          >
+            Ask &amp; Compare
+          </button>
+        )}
         <button
-          className="gf-btn primary"
-          disabled={active || props.participantCount < 1}
+          className="gf-btn"
+          disabled={active || !props.topic.trim() || props.participantCount < 1}
           onClick={props.onStart}
-          title="Run the structured 6-round debate"
+          title="Run the full structured 6-round cross-critique debate"
         >
-          Start debate
+          6-Round Debate
         </button>
-        <button className="gf-btn" disabled={!active} onClick={props.onPauseToggle} title="Pause between turns">
-          {phase === 'paused' ? 'Resume' : 'Pause'}
-        </button>
-        <button className="gf-btn danger" disabled={!active} onClick={props.onStop} title="Stop the debate and declare a winner">
-          Stop
-        </button>
+        {active && (
+          <>
+            <button className="gf-btn" onClick={props.onPauseToggle} title="Pause between turns">
+              {phase === 'paused' ? 'Resume' : 'Pause'}
+            </button>
+            <button className="gf-btn danger" onClick={props.onStop} title="Stop the debate and declare a winner">
+              Stop
+            </button>
+          </>
+        )}
         <button className="gf-btn" disabled={active} onClick={props.onReset} title="Clear the room">
-          New conference
+          Clear
         </button>
         <span className="gf-muted" style={{ fontSize: 12 }}>
           {status}
         </span>
       </div>
-      <div className="gf-row" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-        {DEBATE_ROUNDS.map((r, i) => (
-          <span
-            key={r.id}
-            className={`gf-round-chip${i === roundIndex && active ? ' active' : ''}${i < roundIndex || finished ? ' done' : ''}`}
-            title={r.label}
-          >
-            {r.short}
-          </span>
-        ))}
-      </div>
+      {(active || finished) && (
+        <div className="gf-row" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+          {DEBATE_ROUNDS.map((r, i) => (
+            <span
+              key={r.id}
+              className={`gf-round-chip${i === roundIndex && active ? ' active' : ''}${i < roundIndex || finished ? ' done' : ''}`}
+              title={r.label}
+            >
+              {r.short}
+            </span>
+          ))}
+        </div>
+      )}
       {props.discussion && (
         <div className="gf-row" style={{ gap: 8, marginTop: 6 }}>
           <input

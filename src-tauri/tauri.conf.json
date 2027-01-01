@@ -4,7 +4,7 @@
     "security": {
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPDATA/**", "$TEMP/**", "$HOME/**"]
+        "scope": ["$APPDATA/**", "$TEMP/**"]
       },
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; media-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; font-src 'self'; connect-src 'self' http://localhost:* http://127.0.0.1:* https://*"
     },

@@ -324,7 +324,7 @@ pub fn call_hangup(app: &tauri::AppHandle, call_sid: &str) -> Result<Value, Stri
         &sid,
         &token,
         &url,
-        &[("Status", "completed")],
+        vec![("Status".to_string(), "completed".to_string())],
     ))?;
     if code == 200 {
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);

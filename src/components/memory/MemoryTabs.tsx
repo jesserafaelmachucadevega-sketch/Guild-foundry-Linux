@@ -7,9 +7,10 @@ import React, { useState } from 'react';
 import { MemoryPanel } from './MemoryPanel';
 import { KnowledgeBridge } from './KnowledgeBridge';
 import { ResearchPanel } from './ResearchPanel';
+import { DocumentVault } from './DocumentVault';
 
 export function MemoryTabs(): React.ReactElement {
-  const [tab, setTab] = useState<'memory' | 'bridge' | 'research'>('memory');
+  const [tab, setTab] = useState<'memory' | 'vault' | 'bridge' | 'research'>('memory');
   return (
     <div className="gf-workspace">
       <div className="gf-pane" style={{ flex: 1, minWidth: 0 }}>
@@ -23,6 +24,14 @@ export function MemoryTabs(): React.ReactElement {
               onClick={() => setTab('memory')}
             >
               Memory
+            </button>
+            <button
+              role="tab"
+              aria-selected={tab === 'vault'}
+              className={tab === 'vault' ? 'active' : ''}
+              onClick={() => setTab('vault')}
+            >
+              Document Vault
             </button>
             <button
               role="tab"
@@ -43,6 +52,7 @@ export function MemoryTabs(): React.ReactElement {
           </span>
         </div>
         {tab === 'memory' && <MemoryPanel />}
+        {tab === 'vault' && <DocumentVault />}
         {tab === 'bridge' && <KnowledgeBridge />}
         {tab === 'research' && <ResearchPanel />}
       </div>

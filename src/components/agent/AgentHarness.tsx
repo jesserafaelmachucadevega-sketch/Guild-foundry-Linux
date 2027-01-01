@@ -46,18 +46,48 @@ import { SuggestedList } from '../SuggestedList';
 import { AvatarStatus, getAvatarGender, onAvatarChange, type AvatarActivity, type AvatarGender } from '../avatar/AvatarStatus';
 import type { ImageAttachment } from '../../lib/chat';
 import { VoiceControls } from '../voice/VoiceControls';
-import { getSpeechEnabled, speakText } from '../voice/speech';
+import { enqueueSpeechSentence, getSpeechEnabled, speakText, stopSpeech } from '../voice/speech';
 import { MemoryTabs } from '../memory/MemoryTabs';
 import { AvatarPicker } from '../avatar/AvatarPicker';
 import { FloatingShell } from '../common/FloatingWindow';
 import { saveRecoveryPoint } from '../diagnostics/CrashRecovery';
+import { ArtifactPreviewPane, type PreviewArtifact } from './ArtifactPreviewPane';
+import type { QuickAskPayload } from '../common/QuickAskOverlay';
+import { useUiMode } from '../../lib/uiMode';
 import './agent.css';
+
+type AutopilotMode = 'manual' | 'privacy_local' | 'smart_hybrid' | 'auto_failover';
+
+interface AgentSkillRow {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  prompt_template: string;
+  builtin: boolean;
+}
+
+interface AgentComputerStatus {
+  root: string;
+  isolation: string;
+  bwrap_available: boolean;
+  python_available: boolean;
+  libreoffice_available: boolean;
+  disk_usage_bytes: number;
+  file_count: number;
+}
+
+const SENSITIVE_RE = /\b(ssn|social security|password|secret|bank|credit card|medical|tax|private|confidential|libreoffice|clean my|local file)\b|\/home\//i;
 
 interface Props {
   onToast: (t: string) => void;
   onNavigate: (s: NavSection) => void;
+  /** Jump directly to a specific AI Models tab (Cloud AI vs Free Offline AI). */
+  onOpenModels?: (tab: 'providers' | 'offline' | 'catalog') => void;
   /** 'agent' = the Personal Agent tab; 'projects' = the coding workspace. */
   variant?: 'agent' | 'projects';
+  /** Incoming prompt (+ optional screenshot) from the Quick Ask overlay. */
+  quickAsk?: QuickAskPayload | null;
 }
 
 const DEFAULT_AGENT_PROMPT = `You are the user's personal AI companion inside Guild Foundry.
@@ -604,7 +634,28 @@ function SamplingEditor({
   );
 }
 
-export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props): React.ReactElement {
+export function AgentHarness({ onToast, onNavigate, onOpenModels, variant = 'agent', quickAsk }: Props): React.ReactElement {
+  const [uiMode] = useUiMode();
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onClick);
+    };
+  }, [moreMenuOpen]);
   const isProjects = variant === 'projects';
   const workspaceKey = isProjects ? 'projects' : 'agent';
   const promptKey = isProjects ? 'projects-agent' : 'agent-harness';
@@ -615,6 +666,50 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
   const [showChats, setShowChats] = useState(false);
   const [chatSearch, setChatSearch] = useState('');
   const [pendingImages, setPendingImages] = useState<Array<{ name: string; mimeType: string; base64: string }>>([]);
+  const [previewArtifact, setPreviewArtifact] = useState<PreviewArtifact | null>(null);
+  const [autopilot, setAutopilot] = useState<AutopilotMode>('auto_failover');
+  const [skills, setSkills] = useState<AgentSkillRow[]>([]);
+  const [showSkillsModal, setShowSkillsModal] = useState(false);
+  const [skillForm, setSkillForm] = useState<{ id?: string; slug: string; title: string; description: string; prompt_template: string }>({
+    slug: '',
+    title: '',
+    description: '',
+    prompt_template: '',
+  });
+  const [compStatus, setCompStatus] = useState<AgentComputerStatus | null>(null);
+  const speechOnRef = useRef(false);
+  const speechBufRef = useRef('');
+  const streamedSpeechRef = useRef(false);
+  const failoverAttemptedRef = useRef(false);
+  const lastUserPromptRef = useRef('');
+  const handledQuickAskRef = useRef<number>(0);
+
+  const refreshSkills = useCallback(async () => {
+    if (!isDesktop()) return;
+    try {
+      const list = await invoke<AgentSkillRow[]>('skills_list');
+      setSkills(list ?? []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const refreshComputerStatus = useCallback(async () => {
+    if (!isDesktop()) return;
+    try {
+      setCompStatus(await invoke<AgentComputerStatus>('computer_status'));
+    } catch {
+      setCompStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSkills();
+    void refreshComputerStatus();
+    void getSpeechEnabled().then((on) => {
+      speechOnRef.current = on;
+    });
+  }, [refreshSkills, refreshComputerStatus]);
   const [tab, setTab] = useState<'chat' | 'memory'>('chat');
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [providerId, setProviderId] = useState('');
@@ -1034,7 +1129,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           .catch(() => undefined);
         void getSpeechEnabled()
           .then((on) => {
-            if (!on) return;
+            if (!on || streamedSpeechRef.current) return;
             const last = t.filter((m) => m.role === 'assistant').pop();
             if (last?.content.trim()) void speakText(stripToolFences(last.content)).catch(() => undefined);
           })
@@ -1098,6 +1193,19 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               return { ...m, text: base + chunk, full: (m.full ?? '') + chunk };
             }),
           );
+          if (speechOnRef.current) {
+            speechBufRef.current += chunk;
+            const buf = speechBufRef.current;
+            // Stream each completed sentence outside fenced code blocks immediately to Kokoro TTS.
+            if (!buf.includes('```')) {
+              const m = buf.match(/^([\s\S]+?[.!?])(\s+)([\s\S]*)$/);
+              if (m && m[1].trim().length >= 16) {
+                streamedSpeechRef.current = true;
+                enqueueSpeechSentence(m[1].trim());
+                speechBufRef.current = m[3];
+              }
+            }
+          }
           break;
         }
         case 'assistant_done': {
@@ -1263,9 +1371,44 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           } else if (e.status === 'error') {
             markRunning(false);
             setToolActive(false);
-            setThreadSync((prev) => [...prev, { id: newId('sys'), role: 'system', text: `Loop error: ${e.detail ?? 'unknown'}`, media: [], artifacts: [], ts: Date.now() }]);
-            pushTrace('info', 'Turn error', e.detail);
+            // Automatic failover in Auto Failover / Smart Hybrid mode: try next connected provider once.
+            const canFailover =
+              (autopilot === 'auto_failover' || autopilot === 'smart_hybrid') &&
+              !failoverAttemptedRef.current &&
+              lastUserPromptRef.current.trim().length > 0;
+            const fallbackProv = canFailover
+              ? providers.find((p) => p.id !== providerId && (p.status === 'connected' || isLocalProvider(p)))
+              : undefined;
+            if (fallbackProv) {
+              failoverAttemptedRef.current = true;
+              onToast(`Primary provider failed — failing over to ${fallbackProv.name}`);
+              void listModels(fallbackProv.id)
+                .then((ms) => {
+                  const nextModel = ms[0]?.model_id;
+                  if (!nextModel) throw new Error('no models on fallback provider');
+                  setProviderId(fallbackProv.id);
+                  setModelId(nextModel);
+                  pushTrace('info', `Autopilot failover → ${fallbackProv.name}/${nextModel}`, e.detail);
+                  const retryText = lastUserPromptRef.current;
+                  window.setTimeout(() => {
+                    startLoopRef.current?.(retryText, { resume: true, resumeNote: `Failover to ${fallbackProv.name}` });
+                  }, 120);
+                })
+                .catch(() => {
+                  setThreadSync((prev) => [
+                    ...prev,
+                    { id: newId('sys'), role: 'system', text: `Loop error: ${e.detail ?? 'unknown'}`, media: [], artifacts: [], ts: Date.now() },
+                  ]);
+                });
+            } else {
+              setThreadSync((prev) => [...prev, { id: newId('sys'), role: 'system', text: `Loop error: ${e.detail ?? 'unknown'}`, media: [], artifacts: [], ts: Date.now() }]);
+              pushTrace('info', 'Turn error', e.detail);
+            }
           } else {
+            if (speechOnRef.current && streamedSpeechRef.current && speechBufRef.current.trim()) {
+              enqueueSpeechSentence(speechBufRef.current.trim());
+              speechBufRef.current = '';
+            }
             finishTurn(e.status, e.detail);
           }
           break;
@@ -1303,6 +1446,8 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
       }));
   }, []);
 
+  const startLoopRef = useRef<((u: string, o?: { resume?: boolean; resumeNote?: string; replyToId?: string }) => void) | null>(null);
+
   const startLoop = useCallback(
     (userText: string, opts?: { resume?: boolean; resumeNote?: string; replyToId?: string }) => {
       if (runningRef.current) return;
@@ -1314,11 +1459,34 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
         onToast('Connect a provider first — open the Model & API Hub');
         return;
       }
+      // Privacy / Hybrid routing: keep sensitive/local prompts on a local GGUF/Ollama model when configured.
+      let chosenProviderId = providerId;
+      let chosenModelId = modelId;
+      if (!opts?.resume && (autopilot === 'privacy_local' || (autopilot === 'smart_hybrid' && SENSITIVE_RE.test(userText)))) {
+        const curProv = providers.find((p) => p.id === providerId);
+        if (!isLocalProvider(curProv)) {
+          const localProv = providers.find((p) => isLocalProvider(p) && p.status === 'connected');
+          if (localProv) {
+            chosenProviderId = localProv.id;
+            onToast(`Privacy Autopilot routed this prompt locally (${localProv.name})`);
+          }
+        }
+      }
+      if (!opts?.resume) {
+        failoverAttemptedRef.current = false;
+        lastUserPromptRef.current = userText;
+      }
+      speechBufRef.current = '';
+      streamedSpeechRef.current = false;
+      void getSpeechEnabled().then((on) => {
+        speechOnRef.current = on;
+      });
+      stopSpeech();
       markRunning(true);
       setPendingApproval(null);
       asstFullRef.current = '';
       const history = buildHistory(userText);
-      const currentIsLocal = isLocalProvider(providers.find((p) => p.id === providerId));
+      const currentIsLocal = isLocalProvider(providers.find((p) => p.id === chosenProviderId));
       const attachedImages: ImageAttachment[] = !opts?.resume
         ? pendingImages.map((img) => ({ mimeType: img.mimeType, base64: img.base64 }))
         : [];
@@ -1330,12 +1498,12 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
         setThreadSync((prev) => [
           ...prev,
           { id: uid, role: 'user', text: userText, media: [], artifacts: [], ts: Date.now(), replyTo: opts?.replyToId },
-          { id: aid, role: 'assistant', text: '', full: '', isLocal: currentIsLocal, media: [], artifacts: [], modelName: modelId, ts: Date.now() },
+          { id: aid, role: 'assistant', text: '', full: '', isLocal: currentIsLocal, media: [], artifacts: [], modelName: chosenModelId, ts: Date.now() },
         ]);
       } else {
         const aid = newId('a');
         asstIdRef.current = aid;
-        setThreadSync((prev) => [...prev, { id: aid, role: 'assistant', text: '', full: '', isLocal: currentIsLocal, media: [], artifacts: [], modelName: modelId, ts: Date.now() }]);
+        setThreadSync((prev) => [...prev, { id: aid, role: 'assistant', text: '', full: '', isLocal: currentIsLocal, media: [], artifacts: [], modelName: chosenModelId, ts: Date.now() }]);
         pushTrace('info', 'Resuming loop', opts.resumeNote);
       }
       if (desktop) {
@@ -1346,31 +1514,66 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
           at: Date.now(),
         }).catch(() => undefined);
       }
-      const handle = runToolLoop({
-        providerId,
-        modelId,
-        systemPrompt: agentPrompt,
-        sessionId,
-        agentId,
-        maxTurns: 12,
-        history,
-        params: {
-          temperature: sampling.temperature,
-          topP: sampling.topP,
-          topK: sampling.topK,
-          seed: sampling.seed,
-          presencePenalty: sampling.presencePenalty,
-          frequencyPenalty: sampling.frequencyPenalty,
-          stop: sampling.stop,
-        },
-        userMessage: userText,
-        userImages: attachedImages.length > 0 ? attachedImages : undefined,
-        onEvent: handleEvent,
-      });
-      cancelRef.current = handle.cancel;
+      const launch = (pid: string, mid: string) => {
+        const handle = runToolLoop({
+          providerId: pid,
+          modelId: mid,
+          systemPrompt: agentPrompt,
+          sessionId,
+          agentId,
+          maxTurns: 12,
+          history,
+          params: {
+            temperature: sampling.temperature,
+            topP: sampling.topP,
+            topK: sampling.topK,
+            seed: sampling.seed,
+            presencePenalty: sampling.presencePenalty,
+            frequencyPenalty: sampling.frequencyPenalty,
+            stop: sampling.stop,
+          },
+          userMessage: userText,
+          userImages: attachedImages.length > 0 ? attachedImages : undefined,
+          onEvent: handleEvent,
+        });
+        cancelRef.current = handle.cancel;
+      };
+      if (chosenProviderId !== providerId) {
+        void listModels(chosenProviderId)
+          .then((ms) => {
+            const lm = ms[0]?.model_id ?? chosenModelId;
+            launch(chosenProviderId, lm);
+          })
+          .catch(() => launch(providerId, modelId));
+      } else {
+        launch(chosenProviderId, chosenModelId);
+      }
     },
-    [desktop, providerId, modelId, providers, pendingImages, sessionId, handleEvent, onToast, pushTrace, buildHistory, sampling, agentId, markRunning, agentPrompt, isProjects, conversationId],
+    [desktop, providerId, modelId, providers, pendingImages, sessionId, handleEvent, onToast, pushTrace, buildHistory, sampling, agentId, markRunning, agentPrompt, isProjects, conversationId, autopilot],
   );
+  startLoopRef.current = startLoop;
+
+  // Handle incoming Quick Ask payloads (Ctrl+Shift+Space / tray Quick Ask).
+  useEffect(() => {
+    if (!quickAsk || quickAsk.nonce === handledQuickAskRef.current) return;
+    handledQuickAskRef.current = quickAsk.nonce;
+    if (quickAsk.image) {
+      setPendingImages((prev) => [
+        ...prev,
+        {
+          name: quickAsk.image!.name,
+          mimeType: quickAsk.image!.mime,
+          base64: quickAsk.image!.data_base64,
+        },
+      ]);
+    }
+    setTab('chat');
+    if (providerId && modelId && !runningRef.current) {
+      window.setTimeout(() => startLoopRef.current?.(quickAsk.prompt), 60);
+    } else {
+      setInput(quickAsk.prompt);
+    }
+  }, [quickAsk, providerId, modelId]);
 
   const send = useCallback(
     (text: string) => {
@@ -1893,7 +2096,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                 </select>
               </label>
             </div>
-            <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+            <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap', position: 'relative' }} ref={moreMenuRef}>
               <button
                 className={`gf-icon-btn ${showChats ? 'active' : ''}`}
                 onClick={() => {
@@ -1904,34 +2107,163 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               >
                 Chats ({conversations.length})
               </button>
-              <button className="gf-icon-btn" onClick={() => setShowTrace((s) => !s)} title="Toggle activity trace">
-                {showTrace ? 'Hide trace' : 'Trace'}
-              </button>
-              <button className="gf-icon-btn" onClick={() => void reloadProviders()} title="Reload providers">
-                Reload
-              </button>
               <button className="gf-icon-btn" onClick={newChat} title="Start a new conversation">
                 + New chat
               </button>
+              {uiMode === 'pro' && (
+                <>
+                  <select
+                    className="gf-select"
+                    style={{ width: 'auto', fontSize: 12, padding: '2px 6px' }}
+                    value={autopilot}
+                    onChange={(e) => setAutopilot(e.target.value as AutopilotMode)}
+                    title="Routing Autopilot"
+                  >
+                    <option value="auto_failover">Autopilot: Failover</option>
+                    <option value="smart_hybrid">Autopilot: Hybrid</option>
+                    <option value="privacy_local">Autopilot: Local First</option>
+                    <option value="manual">Autopilot: Manual</option>
+                  </select>
+                  <button
+                    className={`gf-icon-btn ${showSkillsModal ? 'active' : ''}`}
+                    onClick={() => {
+                      setShowSkillsModal((s) => !s);
+                      void refreshSkills();
+                    }}
+                  >
+                    /Skills
+                  </button>
+                  <button
+                    className={`gf-icon-btn ${previewArtifact ? 'active' : ''}`}
+                    onClick={() =>
+                      setPreviewArtifact((cur) =>
+                        cur
+                          ? null
+                          : {
+                              lang: 'html',
+                              title: 'Live Preview',
+                              code: '<h2>Live Artifact Preview</h2><p>Click <strong>Preview</strong> on any HTML, SVG, or Mermaid block in chat, or switch to the <strong>Localhost</strong> tab to inspect a running app.</p>',
+                            },
+                      )
+                    }
+                  >
+                    Preview
+                  </button>
+                  <button className="gf-icon-btn" onClick={() => setShowTrace((s) => !s)}>
+                    {showTrace ? 'Hide trace' : 'Trace'}
+                  </button>
+                </>
+              )}
               {docPreview && !showPreview && (
                 <button className="gf-icon-btn" onClick={() => setShowPreview(true)} title={`Reopen ${docPreview.name}`}>
-                  Preview
+                  Doc
                 </button>
               )}
               <button
-                className="gf-icon-btn"
-                onClick={() => setShowAgentSettings((s) => !s)}
-                title="Agent settings — prompt, avatar, sampling"
+                className={`gf-icon-btn ${moreMenuOpen ? 'active' : ''}`}
+                onClick={() => setMoreMenuOpen((o) => !o)}
+                title="More chat tools, skills, autopilot, preview & settings"
               >
-                {showAgentSettings ? 'Hide settings' : 'Settings'}
+                ⋯ More
               </button>
-              <button
-                className="gf-icon-btn"
-                onClick={() => setFloating((f) => !f)}
-                title={floating ? 'Dock the chat back into the page' : 'Pop the chat out into a movable window'}
-              >
-                {floating ? 'Dock' : 'Pop out'}
-              </button>
+              {moreMenuOpen && (
+                <div
+                  className="gf-pane"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: '100%',
+                    marginTop: 6,
+                    zIndex: 50,
+                    minWidth: 230,
+                    padding: 8,
+                    borderRadius: 8,
+                    boxShadow: '0 10px 30px rgba(0,0,0,0.35)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <label className="gf-label" style={{ margin: 0, fontSize: 11 }}>
+                    Smart Routing
+                    <select
+                      className="gf-select"
+                      style={{ width: '100%', marginTop: 3, fontSize: 12 }}
+                      value={autopilot}
+                      onChange={(e) => setAutopilot(e.target.value as AutopilotMode)}
+                    >
+                      <option value="auto_failover">Auto Failover</option>
+                      <option value="smart_hybrid">Smart Hybrid (Private = Local)</option>
+                      <option value="privacy_local">Local First</option>
+                      <option value="manual">Manual</option>
+                    </select>
+                  </label>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      setShowSkillsModal((s) => !s);
+                      void refreshSkills();
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    /Skills &amp; Shortcuts
+                  </button>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      setPreviewArtifact((cur) =>
+                        cur
+                          ? null
+                          : {
+                              lang: 'html',
+                              title: 'Live Preview',
+                              code: '<h2>Live Artifact Preview</h2><p>Click <strong>Preview</strong> on any HTML, SVG, or Mermaid block in chat, or switch to the <strong>Localhost</strong> tab to inspect a running app.</p>',
+                            },
+                      );
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    {previewArtifact ? 'Close Live Preview' : 'Open Live Preview'}
+                  </button>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      setShowTrace((s) => !s);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    {showTrace ? 'Hide Activity Trace' : 'Show Activity Trace'}
+                  </button>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      setShowAgentSettings((s) => !s);
+                      void refreshComputerStatus();
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    {showAgentSettings ? 'Hide Chat Settings' : 'Chat Settings & Sandbox'}
+                  </button>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      setFloating((f) => !f);
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    {floating ? 'Dock Window' : 'Pop Out Floating Chat'}
+                  </button>
+                  <button
+                    className="gf-btn gf-btn-sm"
+                    onClick={() => {
+                      void reloadProviders();
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    Reload Providers
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -2055,20 +2387,160 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               <div className="agent-settings-col">
                 <div className="gf-label">Sampling — {providerId || 'select a provider first'}</div>
                 <SamplingEditor providerId={providerId} sampling={sampling} onChange={(next) => void applySampling(next)} />
+                {compStatus && (
+                  <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--gf-border)' }}>
+                    <div className="gf-label">Agent&apos;s Own Computer (Sandbox)</div>
+                    <div className="gf-muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                      Isolation: <strong>{compStatus.isolation}</strong>
+                      <br />
+                      Files: {compStatus.file_count} · {(compStatus.disk_usage_bytes / (1024 * 1024)).toFixed(2)} MB
+                      <br />
+                      Python: {compStatus.python_available ? 'ready' : 'missing'} · LibreOffice: {compStatus.libreoffice_available ? 'ready' : 'not installed'}
+                    </div>
+                    <button
+                      className="gf-btn gf-btn-sm danger"
+                      style={{ marginTop: 6 }}
+                      onClick={() => {
+                        if (!window.confirm("Wipe all files inside the Agent's Own Computer sandbox?")) return;
+                        void invoke('computer_reset')
+                          .then(() => {
+                            onToast("Agent's sandbox computer reset");
+                            void refreshComputerStatus();
+                          })
+                          .catch((e) => onToast(e instanceof Error ? e.message : String(e)));
+                      }}
+                    >
+                      Reset Agent Computer
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {showSkillsModal && (
+            <div
+              className="gf-pane"
+              style={{
+                borderBottom: '1px solid var(--gf-border)',
+                padding: '10px 12px',
+                maxHeight: 280,
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div className="gf-row" style={{ justifyContent: 'space-between' }}>
+                <strong>Slash Skills (type / in chat to invoke)</strong>
+                <button className="gf-icon-btn" onClick={() => setShowSkillsModal(false)}>✕</button>
+              </div>
+              <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                {skills.map((sk) => (
+                  <span
+                    key={sk.id}
+                    className="gf-badge"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+                    title={sk.description}
+                    onClick={() => {
+                      setInput(`/${sk.slug} `);
+                      setShowSkillsModal(false);
+                    }}
+                  >
+                    /{sk.slug}
+                    {!sk.builtin && (
+                      <button
+                        className="gf-icon-btn"
+                        style={{ padding: '0 3px', fontSize: 10 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void invoke('skills_delete', { id: sk.id })
+                            .then(() => refreshSkills())
+                            .then(() => onToast(`Deleted /${sk.slug}`));
+                        }}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+              <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <input
+                  className="gf-input"
+                  style={{ width: 140 }}
+                  placeholder="slug (e.g. standup)"
+                  value={skillForm.slug}
+                  onChange={(e) => setSkillForm((f) => ({ ...f, slug: e.target.value }))}
+                />
+                <input
+                  className="gf-input"
+                  style={{ width: 170 }}
+                  placeholder="Title"
+                  value={skillForm.title}
+                  onChange={(e) => setSkillForm((f) => ({ ...f, title: e.target.value }))}
+                />
+                <input
+                  className="gf-input gf-grow"
+                  placeholder="Prompt template (use {{input}} for extra text)"
+                  value={skillForm.prompt_template}
+                  onChange={(e) => setSkillForm((f) => ({ ...f, prompt_template: e.target.value }))}
+                />
+                <button
+                  className="gf-btn primary gf-btn-sm"
+                  onClick={() => {
+                    void invoke('skills_save', { input: skillForm })
+                      .then(() => {
+                        setSkillForm({ slug: '', title: '', description: '', prompt_template: '' });
+                        onToast('Skill saved');
+                        void refreshSkills();
+                      })
+                      .catch((e) => onToast(e instanceof Error ? e.message : String(e)));
+                  }}
+                >
+                  Save skill
+                </button>
               </div>
             </div>
           )}
 
           {providers.length === 0 && (
-            <div className="agent-notice">
-              <span>No providers configured yet.</span>{' '}
-              <button className="gf-btn gf-btn-sm" onClick={() => onNavigate('models-api')}>
-                Open Model & API Hub
-              </button>
+            <div style={{ padding: '14px 16px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+              <div className="conn-card">
+                <div className="conn-card-head">
+                  <strong>Use Free Offline AI</strong>
+                  <span className="conn-badge conn-badge-ok">100% Private</span>
+                </div>
+                <p className="conn-tagline">
+                  Download a model that fits your computer and chat completely offline — no API key or subscription needed.
+                </p>
+                <button
+                  className="gf-btn primary"
+                  onClick={() => (onOpenModels ? onOpenModels('offline') : onNavigate('models-api'))}
+                >
+                  Download Free Offline AI →
+                </button>
+              </div>
+              <div className="conn-card">
+                <div className="conn-card-head">
+                  <strong>Connect a Cloud AI</strong>
+                  <span className="conn-badge">OpenAI · Claude · Gemini</span>
+                </div>
+                <p className="conn-tagline">
+                  Paste an API key from OpenAI, Anthropic, Google Gemini, OpenRouter, or DeepSeek — stored safely in your OS keyring.
+                </p>
+                <button
+                  className="gf-btn"
+                  onClick={() => (onOpenModels ? onOpenModels('providers') : onNavigate('models-api'))}
+                >
+                  Connect Cloud API Key →
+                </button>
+              </div>
             </div>
           )}
 
-          <div className="agent-thread" aria-live="polite" ref={threadContainerRef}>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
+          <div className="agent-thread" style={{ flex: 1, minWidth: 0 }} aria-live="polite" ref={threadContainerRef}>
             {thread.length === 0 && (
               <div className="agent-empty">
                 <p>
@@ -2123,6 +2595,7 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
                     }));
                   }}
                   reactions={reactions}
+                  onPreviewArtifact={(art) => setPreviewArtifact(art)}
                   onArtifactSubmit={running || pendingApproval || pendingQuestion ? undefined : handleArtifactSubmit}
                   assistantVariant={
                     (m.isLocal ?? isLocalProvider(providers.find((p) => p.id === providerId))) ? 'local' : 'cloud'
@@ -2172,6 +2645,12 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
             })}
             <div ref={threadEndRef} />
           </div>
+          <ArtifactPreviewPane
+            artifact={previewArtifact}
+            onClose={() => setPreviewArtifact(null)}
+            onToast={onToast}
+          />
+          </div>
 
           {showScrollBottom && (
             <button
@@ -2200,18 +2679,20 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
               the message box so a pending decision can never be scrolled out
               of view or lost to a remount. */}
 
-          <div className="agent-quick" aria-label="Quick actions">
-            {QUICK_SEND.map((q) => (
-              <button key={q.label} className="gf-btn gf-btn-sm" disabled={running || !providerId} onClick={() => send(q.prompt)}>
-                {q.label}
-              </button>
-            ))}
-            {QUICK_INSERT.map((q) => (
-              <button key={q.label} className="gf-btn gf-btn-sm" disabled={running} onClick={() => setInput(q.starter)}>
-                {q.label}…
-              </button>
-            ))}
-          </div>
+          {(thread.length === 0 || uiMode === 'pro') && (
+            <div className="agent-quick" aria-label="Quick actions">
+              {QUICK_SEND.map((q) => (
+                <button key={q.label} className="gf-btn gf-btn-sm" disabled={running || !providerId} onClick={() => send(q.prompt)}>
+                  {q.label}
+                </button>
+              ))}
+              {QUICK_INSERT.map((q) => (
+                <button key={q.label} className="gf-btn gf-btn-sm" disabled={running} onClick={() => setInput(q.starter)}>
+                  {q.label}…
+                </button>
+              ))}
+            </div>
+          )}
 
           <SuggestedList conversationId={conversationId} onRun={(prompt) => send(prompt)} refreshToken={suggestToken} />
 
@@ -2318,6 +2799,44 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
             </div>
           )}
 
+          {input.startsWith('/') && !running && skills.length > 0 && (() => {
+            const q = input.slice(1).split(/\s/)[0].toLowerCase();
+            const matches = skills.filter((s) => s.slug.startsWith(q) || s.title.toLowerCase().includes(q)).slice(0, 6);
+            if (matches.length === 0) return null;
+            return (
+              <div
+                className="gf-pane"
+                style={{
+                  margin: '0 12px 4px',
+                  padding: 6,
+                  display: 'flex',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  borderRadius: 6,
+                }}
+              >
+                {matches.map((sk) => (
+                  <button
+                    key={sk.id}
+                    className="gf-btn gf-btn-sm"
+                    title={sk.description}
+                    onClick={() => {
+                      const extra = input.replace(/^\/\S*\s*/, '').trim();
+                      const expanded = sk.prompt_template.includes('{{input}}')
+                        ? sk.prompt_template.replace('{{input}}', extra)
+                        : extra
+                          ? `${sk.prompt_template}\n\n${extra}`
+                          : sk.prompt_template;
+                      setInput(expanded);
+                    }}
+                  >
+                    <strong>/{sk.slug}</strong> — {sk.title}
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
+
           <div className="agent-inputrow">
             <button
               className="gf-icon-btn"
@@ -2331,11 +2850,29 @@ export function AgentHarness({ onToast, onNavigate, variant = 'agent' }: Props):
             <input
               className="gf-input"
               value={input}
-              placeholder={running ? 'Agent is working…' : replyTo ? `Replying to "${replyTo.text.slice(0, 40)}"` : 'Ask your agent anything…'}
+              placeholder={running ? 'Agent is working…' : replyTo ? `Replying to "${replyTo.text.slice(0, 40)}"` : 'Ask your agent anything… (type / for skills)'}
               disabled={running}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) sendWithReply(input);
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  const trimmed = input.trim();
+                  if (trimmed.startsWith('/')) {
+                    const slug = trimmed.slice(1).split(/\s/)[0].toLowerCase();
+                    const rest = trimmed.replace(/^\/\S*\s*/, '').trim();
+                    const match = skills.find((s) => s.slug === slug);
+                    if (match) {
+                      e.preventDefault();
+                      const expanded = match.prompt_template.includes('{{input}}')
+                        ? match.prompt_template.replace('{{input}}', rest)
+                        : rest
+                          ? `${match.prompt_template}\n\n${rest}`
+                          : match.prompt_template;
+                      sendWithReply(expanded);
+                      return;
+                    }
+                  }
+                  sendWithReply(input);
+                }
               }}
             />
             {running ? (

@@ -244,7 +244,7 @@ fn text_events(
     use quick_xml::Reader;
 
     fn in_list(n: &[u8], list: &[&[u8]]) -> bool {
-        list.iter().any(|s| *s == n)
+        list.contains(&n)
     }
 
     let mut reader = Reader::from_str(xml);
@@ -581,7 +581,8 @@ pub fn convert(
 
     // Office/PDF/RTF outputs need a system converter.
     let soffice_first = matches!(target.as_str(), "pdf" | "rtf");
-    let attempts: Vec<(&str, fn(&Path, &Path, &str) -> Result<(), String>)> = if soffice_first {
+    type Converter = (&'static str, fn(&Path, &Path, &str) -> Result<(), String>);
+    let attempts: Vec<Converter> = if soffice_first {
         vec![
             ("libreoffice", convert_with_soffice),
             ("pandoc", convert_with_pandoc),

@@ -9,6 +9,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { invoke, copyToClipboard, isDesktop } from '../../lib/api';
+import { useUiMode } from '../../lib/uiMode';
 import type { McpServerView } from '../mcp/types';
 import { ApiIntegrationCards, StatusBadge, type BadgeState, type IntegrationStatus } from './ApiIntegrationCards';
 import { AccountCards } from './AccountCards';
@@ -855,6 +856,8 @@ function ImageGenCard({ onToast }: { onToast: (msg: string) => void }): React.Re
 }
 
 export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
+  const [uiMode] = useUiMode();
+  const [searchQuery, setSearchQuery] = useState('');
   const [servers, setServers] = useState<McpServerView[]>([]);
   const [connecting, setConnecting] = useState<ConnectorTemplate | null>(null);
   const [url, setUrl] = useState('');
@@ -1015,13 +1018,59 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
         </div>
 
         <p className="conn-intro">
-          Everything you connect here becomes a tool your agent can use — email, calendar,
-          code, web search. Tokens are stored in your OS keychain; the agent sees tool
-          names, never your credentials. Builders keep using the raw MCP panel; this tab
-          is the agent's front door.
+          Connect your apps, accounts, and desktop permissions here. All passwords and API keys stay inside
+          your OS keychain — the AI only sees tool names, never your credentials.
         </p>
 
-        <h3 className="conn-section">Built-in</h3>
+        <div className="gf-row" style={{ gap: 8, marginBottom: 12 }}>
+          <input
+            className="gf-input gf-grow"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter services (e.g. Gmail, GitHub, LibreOffice, Twilio, Google Calendar)…"
+          />
+          {searchQuery && (
+            <button className="gf-btn gf-btn-sm" onClick={() => setSearchQuery('')}>
+              Clear
+            </button>
+          )}
+        </div>
+
+        {servers.length > 0 && (
+          <>
+            <h3 className="conn-section">Active Connected Apps ({servers.length})</h3>
+            <div className="conn-mcp-perm">
+              <span className="gf-muted conn-small">Permission for connected apps:</span>{' '}
+              <PermSelect domain="mcp" onToast={onToast} />
+            </div>
+            <div className="conn-list" style={{ marginBottom: 14 }}>
+              {servers.map((s) => (
+                <div className="conn-row" key={s.id}>
+                  <div>
+                    <strong>{s.name}</strong>{' '}
+                    <span className="gf-muted conn-small">
+                      {s.tool_count} tools · {s.enabled ? 'enabled' : 'disabled'}
+                      {s.oauth_connected ? ' · signed in' : ''}
+                    </span>
+                  </div>
+                  <div className="conn-row-actions">
+                    <button className="gf-btn gf-btn-sm" onClick={() => void toggleEnabled(s)}>
+                      {s.enabled ? 'Disable' : 'Enable'}
+                    </button>
+                    <button
+                      className="gf-btn gf-btn-sm conn-danger"
+                      onClick={() => void disconnect(s)}
+                    >
+                      {s.oauth_connected ? 'Disconnect' : 'Remove'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        <h3 className="conn-section">Built-in Computer &amp; Media Controls</h3>
         <div className="conn-grid">
           <div className="conn-card">
             <div className="conn-card-head">
@@ -1040,6 +1089,38 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
             </p>
             <PermSelect domain="shell" onToast={onToast} />
           </div>
+          <div className="conn-card">
+            <div className="conn-card-head">
+              <strong>Computer Control &amp; LibreOffice</strong>
+              <span className="conn-badge conn-badge-ok">Local only</span>
+            </div>
+            <p className="conn-tagline">
+              Let the agent launch local Linux apps (LibreOffice Writer/Calc/Impress, GIMP, VLC),
+              install/remove packages, clean caches, capture your screen, or read/write the clipboard.
+            </p>
+            <p className="conn-note">
+              <strong>Strict local-only &amp; express permission:</strong> Remote-access tools
+              (SSH, SCP, RDP, netcat) are blocked in Rust. Keep this on <em>Ask every time</em>{' '}
+              so no change happens on your computer without your click.
+            </p>
+            <PermSelect domain="desktop" onToast={onToast} />
+          </div>
+          <div className="conn-card">
+            <div className="conn-card-head">
+              <strong>Agent&apos;s Own Computer (Sandbox)</strong>
+              <span className="conn-badge conn-badge-ok">Isolated</span>
+            </div>
+            <p className="conn-tagline">
+              A private Linux sandbox computer (<code>bubblewrap</code> namespace isolation) where
+              the agent can run Python data analysis, build charts, test scripts, and draft files
+              without touching your host files.
+            </p>
+            <p className="conn-note">
+              Safe to set to <em>Always allow</em> while keeping Computer Control &amp; Terminal on{' '}
+              <em>Ask every time</em>. Reset anytime in Agent Settings.
+            </p>
+            <PermSelect domain="sandbox" onToast={onToast} />
+          </div>
           <ImageGenCard onToast={onToast} />
         </div>
 
@@ -1047,100 +1128,72 @@ export function ConnectionsPanel({ onToast }: Props): React.ReactElement {
 
         <AccountCards onToast={onToast} />
 
-        <h3 className="conn-section">Connect a service</h3>
-        {CATEGORY_ORDER.map((cat) => (
-          <div key={cat}>
-            <h4 className="conn-category">{cat}</h4>
-            <div className="conn-grid">
-              {TEMPLATES.filter((t) => t.category === cat).map((t) => {
-            const existing = servers.find(
-              (s) => s.name.toLowerCase() === t.name.toLowerCase(),
-            );
-            // A server counts as connected only with real credentials:
-            // OAuth signed in, bearer key present, or no-auth built-in enabled.
-            // `enabled` alone (without credentials) is not a connection.
-            const connected = existing && (existing.oauth_connected || existing.bearer_present || (t.auth === 'none' && existing.enabled));
-            return (
-              <div className="conn-card" key={t.id}>
-                <div className="conn-card-head">
-                  <strong>{t.name}</strong>
-                  {connected ? (
-                    <span className="conn-badge conn-badge-ok">Connected</span>
-                  ) : (
-                    <span className="conn-badge">
-                      {t.auth === 'oauth' ? 'OAuth' : t.auth === 'bearer' ? 'API key' : t.auth === 'none' ? 'No sign-in' : ''}
-                    </span>
-                  )}
-                </div>
-                <p className="conn-tagline">{t.tagline}</p>
-                {t.note && <p className="conn-note">{t.note}</p>}
-                {!connected && (
-                  <button
-                    className="gf-btn conn-connect"
-                    onClick={() => openConnect(t)}
-                    disabled={busy}
-                  >
-                    Connect
-                  </button>
-                )}
-                {connected && existing && (
-                  <div className="gf-row" style={{ marginTop: 8 }}>
-                    <button
-                      className="gf-btn gf-btn-sm"
-                      onClick={() => void toggleEnabled(existing)}
-                    >
-                      {existing.enabled ? 'Disable' : 'Enable'}
-                    </button>
-                    <button
-                      className="gf-btn gf-btn-sm conn-danger"
-                      onClick={() => void disconnect(existing)}
-                    >
-                      {existing.oauth_connected ? 'Disconnect' : 'Remove'}
-                    </button>
-                  </div>
-                )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-
-        <h3 className="conn-section">Connected ({servers.length})</h3>
-        <div className="conn-mcp-perm">
-          <span className="gf-muted conn-small">
-            Permission for all connected service tools:
-          </span>{' '}
-          <PermSelect domain="mcp" onToast={onToast} />
-        </div>
-        {servers.length === 0 ? (
-          <p className="gf-muted">Nothing connected yet. Pick a service above.</p>
-        ) : (
-          <div className="conn-list">
-            {servers.map((s) => (
-              <div className="conn-row" key={s.id}>
-                <div>
-                  <strong>{s.name}</strong>{' '}
-                  <span className="gf-muted conn-small">
-                    {s.tool_count} tools · {s.enabled ? 'enabled' : 'disabled'}
-                    {s.oauth_connected ? ' · signed in' : ''}
-                  </span>
-                </div>
-                <div className="conn-row-actions">
-                  <button className="gf-btn gf-btn-sm" onClick={() => void toggleEnabled(s)}>
-                    {s.enabled ? 'Disable' : 'Enable'}
-                  </button>
-                  <button
-                    className="gf-btn gf-btn-sm conn-danger"
-                    onClick={() => void disconnect(s)}
-                  >
-                    {s.oauth_connected ? 'Disconnect' : 'Remove'}
-                  </button>
-                </div>
+        <h3 className="conn-section">Connect More Apps &amp; Services</h3>
+        {CATEGORY_ORDER.map((cat) => {
+          const q = searchQuery.trim().toLowerCase();
+          const items = TEMPLATES.filter(
+            (t) =>
+              t.category === cat &&
+              (!q || t.name.toLowerCase().includes(q) || t.tagline.toLowerCase().includes(q) || cat.toLowerCase().includes(q)),
+          );
+          if (items.length === 0) return null;
+          return (
+            <details key={cat} open={Boolean(q) || uiMode === 'pro'} style={{ marginBottom: 10 }}>
+              <summary className="conn-category" style={{ cursor: 'pointer', listStylePosition: 'inside' }}>
+                {cat} ({items.length})
+              </summary>
+              <div className="conn-grid" style={{ marginTop: 8 }}>
+                {items.map((t) => {
+                  const existing = servers.find(
+                    (s) => s.name.toLowerCase() === t.name.toLowerCase(),
+                  );
+                  const connected = existing && (existing.oauth_connected || existing.bearer_present || (t.auth === 'none' && existing.enabled));
+                  return (
+                    <div className="conn-card" key={t.id}>
+                      <div className="conn-card-head">
+                        <strong>{t.name}</strong>
+                        {connected ? (
+                          <span className="conn-badge conn-badge-ok">Connected</span>
+                        ) : (
+                          <span className="conn-badge">
+                            {t.auth === 'oauth' ? 'OAuth' : t.auth === 'bearer' ? 'API key' : t.auth === 'none' ? 'No sign-in' : ''}
+                          </span>
+                        )}
+                      </div>
+                      <p className="conn-tagline">{t.tagline}</p>
+                      {t.note && <p className="conn-note">{t.note}</p>}
+                      {!connected && (
+                        <button
+                          className="gf-btn conn-connect"
+                          onClick={() => openConnect(t)}
+                          disabled={busy}
+                        >
+                          Connect
+                        </button>
+                      )}
+                      {connected && existing && (
+                        <div className="gf-row" style={{ marginTop: 8 }}>
+                          <button
+                            className="gf-btn gf-btn-sm"
+                            onClick={() => void toggleEnabled(existing)}
+                          >
+                            {existing.enabled ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            className="gf-btn gf-btn-sm conn-danger"
+                            onClick={() => void disconnect(existing)}
+                          >
+                            {existing.oauth_connected ? 'Disconnect' : 'Remove'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ))}
-          </div>
-        )}
+            </details>
+          );
+        })}
 
         {connecting && (
           <div className="conn-modal-backdrop" onClick={() => !busy && setConnecting(null)}>

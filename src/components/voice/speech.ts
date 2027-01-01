@@ -6,6 +6,12 @@ const SPEECH_KEY = 'media.speech_enabled';
 let currentAudio: HTMLAudioElement | null = null;
 let currentDone: (() => void) | null = null;
 let speechGen = 0;
+let speechQueue: string[] = [];
+let queueDraining = false;
+
+export function isSpeechPlaying(): boolean {
+  return currentAudio !== null || queueDraining;
+}
 
 type SpeechListener = (on: boolean) => void;
 const speechListeners = new Set<SpeechListener>();
@@ -18,6 +24,8 @@ export function onSpeechToggle(fn: SpeechListener): () => void {
 
 export function stopSpeech() {
   speechGen += 1;
+  speechQueue = [];
+  queueDraining = false;
   if (currentAudio) {
     currentAudio.pause();
     currentAudio.src = '';
@@ -25,6 +33,56 @@ export function stopSpeech() {
   }
   currentDone?.();
   currentDone = null;
+}
+
+async function playSingleUtterance(clean: string, myGen: number): Promise<void> {
+  if (!clean || myGen !== speechGen) return;
+  const path = await invoke<string>('media_speak_text', { text: clean.slice(0, 5000) });
+  if (myGen !== speechGen) return;
+  await new Promise<void>((resolve, reject) => {
+    const audio = new Audio(convertFileSrc(path));
+    currentAudio = audio;
+    currentDone = resolve;
+    const cleanup = () => {
+      if (currentAudio === audio) {
+        currentAudio = null;
+        currentDone = null;
+      }
+    };
+    audio.onended = () => {
+      cleanup();
+      resolve();
+    };
+    audio.onerror = () => {
+      cleanup();
+      reject(new Error('audio playback failed'));
+    };
+    void audio.play().catch((err) => {
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+/** Queue a completed sentence for low-latency streaming TTS playback without
+ *  cancelling sentences already queued in this turn. */
+export function enqueueSpeechSentence(sentence: string): void {
+  const clean = sentence.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').trim();
+  if (!clean) return;
+  speechQueue.push(clean);
+  if (queueDraining) return;
+  queueDraining = true;
+  const myGen = speechGen;
+  void (async () => {
+    try {
+      while (speechQueue.length > 0 && myGen === speechGen) {
+        const next = speechQueue.shift()!;
+        await playSingleUtterance(next, myGen).catch(() => undefined);
+      }
+    } finally {
+      if (myGen === speechGen) queueDraining = false;
+    }
+  })();
 }
 
 /** Persisted mute/unmute for agent speech output. */
@@ -95,32 +153,132 @@ export async function speakText(text: string): Promise<void> {
   if (!clean) return;
   stopSpeech();
   const myGen = speechGen;
-  const path = await invoke<string>('media_speak_text', { text: clean.slice(0, 5000) });
-  // If user muted or started another utterance while synthesis was in flight, abort silently.
-  if (myGen !== speechGen) return;
-  await new Promise<void>((resolve, reject) => {
-    const audio = new Audio(convertFileSrc(path));
-    currentAudio = audio;
-    currentDone = resolve;
-    const cleanup = () => {
-      if (currentAudio === audio) {
-        currentAudio = null;
-        currentDone = null;
+  await playSingleUtterance(clean, myGen);
+}
+
+/**
+ * Full-duplex hands-free Live Voice loop using Web Audio API RMS energy VAD.
+ * - Detects when the user starts speaking and triggers instant barge-in
+ *   (`stopSpeech()`) if the assistant is talking.
+ * - Captures speech and automatically transcribes after ~1.1s of silence.
+ */
+export async function startLiveVoiceSession(opts: {
+  onTranscript: (text: string) => void;
+  onState?: (state: 'listening' | 'speaking' | 'transcribing') => void;
+  onError?: (msg: string) => void;
+}): Promise<{ stop: () => void }> {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const audioCtx = new AudioContext();
+  const source = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+  const data = new Float32Array(analyser.fftSize);
+
+  let active = true;
+  let speaking = false;
+  let silenceSince = 0;
+  let rec: MediaRecorder | null = null;
+  let chunks: Blob[] = [];
+  const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+
+  const transcribeBlob = async (blob: Blob) => {
+    if (!blob.size || !active) return;
+    opts.onState?.('transcribing');
+    try {
+      let text = '';
+      if (await localSttAvailable()) {
+        try {
+          const pcm = await blobToPcm16k(blob);
+          text = await invoke<string>('media_transcribe_pcm', { data_b64: float32ToBase64(pcm) });
+        } catch {
+          /* fall through to cloud */
+        }
       }
-    };
-    audio.onended = () => {
-      cleanup();
-      resolve();
-    };
-    audio.onerror = () => {
-      cleanup();
-      reject(new Error('audio playback failed'));
-    };
-    void audio.play().catch((err) => {
-      cleanup();
-      reject(err);
-    });
-  });
+      if (!text) {
+        const base64 = await new Promise<string>((res, rej) => {
+          const reader = new FileReader();
+          reader.onloadend = () => res((reader.result as string).split(',')[1] ?? '');
+          reader.onerror = () => rej(new Error('read failed'));
+          reader.readAsDataURL(blob);
+        });
+        if (base64) {
+          text = await invoke<string>('media_transcribe_mic', {
+            audio_base64: base64,
+            content_type: blob.type || 'audio/webm',
+          });
+        }
+      }
+      if (active && text.trim()) opts.onTranscript(text.trim());
+    } catch (e) {
+      if (active) opts.onError?.(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (active) opts.onState?.('listening');
+    }
+  };
+
+  opts.onState?.('listening');
+  const interval = window.setInterval(() => {
+    if (!active) return;
+    analyser.getFloatTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    const now = Date.now();
+    // Higher threshold while assistant audio is playing to avoid echo self-triggering,
+    // while still allowing clear human speech to barge in immediately.
+    const threshold = isSpeechPlaying() ? 0.055 : 0.022;
+
+    if (rms > threshold) {
+      silenceSince = 0;
+      if (!speaking) {
+        speaking = true;
+        if (isSpeechPlaying()) stopSpeech();
+        opts.onState?.('speaking');
+        chunks = [];
+        try {
+          rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+          rec.ondataavailable = (e) => {
+            if (e.data.size > 0) chunks.push(e.data);
+          };
+          rec.start();
+        } catch {
+          speaking = false;
+        }
+      }
+    } else if (speaking) {
+      if (!silenceSince) silenceSince = now;
+      if (now - silenceSince >= 1100) {
+        speaking = false;
+        silenceSince = 0;
+        const finished = rec;
+        const captured = chunks;
+        rec = null;
+        chunks = [];
+        if (finished && finished.state !== 'inactive') {
+          finished.onstop = () => {
+            const blob = new Blob(captured, { type: finished.mimeType || 'audio/webm' });
+            void transcribeBlob(blob);
+          };
+          finished.stop();
+        }
+      }
+    }
+  }, 80);
+
+  return {
+    stop: () => {
+      active = false;
+      window.clearInterval(interval);
+      try {
+        if (rec && rec.state !== 'inactive') rec.stop();
+      } catch {
+        /* ignore */
+      }
+      stream.getTracks().forEach((t) => t.stop());
+      void audioCtx.close();
+    },
+  };
 }
 
 /**

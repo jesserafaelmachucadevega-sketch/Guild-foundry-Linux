@@ -285,7 +285,7 @@ mod tests {
             assert!(!b.title.trim().is_empty(), "{}: title", b.id);
             assert!(!b.objective.trim().is_empty(), "{}: objective", b.id);
             assert!(b.steps.len() >= 3, "{} must have real steps", b.id);
-            assert!(b.red_flags.len() >= 1, "{} must warn about red flags", b.id);
+            assert!(!b.red_flags.is_empty(), "{} must warn about red flags", b.id);
         }
     }
 

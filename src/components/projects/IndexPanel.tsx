@@ -5,6 +5,7 @@
 // `index_watch_stop` backend commands.
 
 import React, { useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke, isDesktop } from '../../lib/api';
 
 interface IndexHit {
@@ -61,20 +62,16 @@ export function IndexPanel({
     if (!isDesktop()) return;
     let cancelled = false;
     let unlisten: (() => void) | null = null;
-    void (async () => {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        const u = await listen<{ path: string; kind: string }>('index://changed', (e) => {
-          setChanges((prev) =>
-            [{ path: e.payload.path, kind: e.payload.kind, at: Date.now() }, ...prev].slice(0, 25),
-          );
-        });
+    void listen<{ path: string; kind: string }>('index://changed', (e) => {
+      setChanges((prev) =>
+        [{ path: e.payload.path, kind: e.payload.kind, at: Date.now() }, ...prev].slice(0, 25),
+      );
+    })
+      .then((u) => {
         if (cancelled) u();
         else unlisten = u;
-      } catch {
-        /* browser preview */
-      }
-    })();
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();

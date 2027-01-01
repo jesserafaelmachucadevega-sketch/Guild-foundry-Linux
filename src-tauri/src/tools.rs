@@ -890,6 +890,245 @@ fn tool_registry() -> Vec<ToolDef> {
             domain: "telephony".into(),
             ready: true,
         },
+        // ---- Agent's Own Private Computer (sandbox domain) ----
+        ToolDef {
+            name: "computer.exec".into(),
+            description: "Run a shell command or script inside the Agent's Own Private Computer (isolated bubblewrap/process sandbox under app data). Full shell pipes/scripts work safely here without touching the user's host files. Remote-host tools (ssh, scp, nc, etc.) remain blocked."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "script": { "type": "string", "description": "Shell command or script to execute inside the agent sandbox computer." },
+                    "cwd": { "type": "string", "description": "Optional relative subdirectory inside agent-computer (e.g. 'projects', 'scratch')." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Timeout in seconds (default 60)." },
+                    "allow_network": { "type": "boolean", "description": "Allow outbound network inside sandbox (default false = offline)." }
+                }),
+                &["script"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "sandbox".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "computer.read".into(),
+            description: "Read a file inside the Agent's Own Private Computer."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "path": { "type": "string", "description": "Relative path inside agent-computer (e.g. 'docs/notes.md')." }
+                }),
+                &["path"],
+            ),
+            risk: RiskLevel::Low,
+            domain: "sandbox".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "computer.write".into(),
+            description: "Create or overwrite a file inside the Agent's Own Private Computer."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "path": { "type": "string", "description": "Relative path inside agent-computer (e.g. 'scratch/script.py')." },
+                    "content": { "type": "string", "description": "File contents to write." }
+                }),
+                &["path", "content"],
+            ),
+            risk: RiskLevel::Low,
+            domain: "sandbox".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "computer.list".into(),
+            description: "List files and folders inside the Agent's Own Private Computer."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "path": { "type": "string", "description": "Optional relative subfolder inside agent-computer." }
+                }),
+                &[],
+            ),
+            risk: RiskLevel::Low,
+            domain: "sandbox".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "code.run_python".into(),
+            description: "Execute Python 3 code inside the Agent's Own Private Computer (offline sandbox) for exact math, CSV/Excel analysis, and generating PNG charts. Save charts into os.environ['GF_OUTPUT_DIR'] so they display inline in chat."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "code": { "type": "string", "description": "Python 3 source code to run." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Timeout in seconds (default 60)." }
+                }),
+                &["code"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "sandbox".into(),
+            ready: true,
+        },
+        // ---- Local Host Computer Control (desktop domain — express permission required) ----
+        ToolDef {
+            name: "system.run_program".into(),
+            description: "Run or launch a local Linux program on the user's computer (e.g. libreoffice, gimp, vlc, code, ffmpeg). STRICT local-only policy blocks remote/network-pivot binaries (ssh, scp, nc, rdesktop, etc.) and raw shells. Express user approval required."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "program": { "type": "string", "description": "Program name or absolute path (e.g. 'libreoffice', 'vlc', 'gimp')." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed directly to the program." },
+                    "cwd": { "type": "string", "description": "Optional working directory." },
+                    "detach": { "type": "boolean", "description": "Set true for GUI apps so they stay open without blocking (default false)." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Timeout for non-detached runs (default 120)." }
+                }),
+                &["program"],
+            ),
+            risk: RiskLevel::High,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "system.libreoffice".into(),
+            description: "Create, convert, or open LibreOffice documents (Writer .odt/.docx, Calc .ods/.xlsx, Impress .odp/.pptx, PDF) on this local computer. Express user approval required before writing or opening files."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "action": { "type": "string", "enum": ["create_document", "create_spreadsheet", "create_presentation", "convert", "open"], "description": "Operation to perform." },
+                    "input_path": { "type": "string", "description": "Existing file path (for convert or open)." },
+                    "output_path": { "type": "string", "description": "Destination file path or directory (defaults to ~/Documents)." },
+                    "title": { "type": "string", "description": "Document title (used for filename and HTML title)." },
+                    "content": { "type": "string", "description": "Document body (Markdown/HTML for Writer/Impress, CSV rows for Calc spreadsheets)." },
+                    "format": { "type": "string", "description": "Target format: odt, docx, pdf, ods, xlsx, odp, pptx, html, txt." },
+                    "open_after": { "type": "boolean", "description": "Launch LibreOffice GUI to show the finished document (default false)." }
+                }),
+                &["action"],
+            ),
+            risk: RiskLevel::High,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "system.package".into(),
+            description: "Search, install, remove, or clean local packages via apt (with pkexec prompt), flatpak, pip, or npm on THIS computer. Express user approval required."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "manager": { "type": "string", "enum": ["apt", "flatpak", "pip", "npm"], "description": "Local package manager." },
+                    "action": { "type": "string", "enum": ["search", "install", "remove", "clean"], "description": "Package action." },
+                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Exact package names." }
+                }),
+                &["manager", "action"],
+            ),
+            risk: RiskLevel::Critical,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "system.cleanup".into(),
+            description: "Audit or clean safe local user caches, trash, partial model downloads, or agent temp files. Run with apply=false first to preview reclaimable space; apply=true deletes only those safe local cache entries after explicit user approval."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "target": { "type": "string", "enum": ["all", "trash", "thumbnails", "downloads_partial", "agent_tmp"], "description": "Which safe local target to audit or clean." },
+                    "apply": { "type": "boolean", "description": "false = read-only preview (recommended first); true = actually delete." }
+                }),
+                &["target", "apply"],
+            ),
+            risk: RiskLevel::High,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "screen.capture".into(),
+            description: "Capture a screenshot of the user's current Linux desktop screen (express approval required) so the assistant can see what is on screen."
+                .into(),
+            schema: schema(serde_json::json!({}), &[]),
+            risk: RiskLevel::Moderate,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "clipboard.read".into(),
+            description: "Read the current text from the user's Linux clipboard (approval-gated)."
+                .into(),
+            schema: schema(serde_json::json!({}), &[]),
+            risk: RiskLevel::Moderate,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "clipboard.write".into(),
+            description: "Copy text into the user's Linux clipboard (approval-gated)."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "text": { "type": "string", "description": "Text to copy to clipboard." }
+                }),
+                &["text"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "audio.transcribe_file".into(),
+            description: "Transcribe any local audio or video file (.wav, .mp3, .m4a, .ogg, .mp4, .mkv) offline using the local Whisper engine (converts non-WAV via ffmpeg automatically)."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "path": { "type": "string", "description": "Absolute local file path to the audio or video file." }
+                }),
+                &["path"],
+            ),
+            risk: RiskLevel::Low,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "desktop.open".into(),
+            description: "Open a local file or URL in the user's default Linux application via xdg-open (approval-gated)."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "target": { "type": "string", "description": "Local file path or http(s) URL to open." }
+                }),
+                &["target"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "desktop".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "rag.search_docs".into(),
+            description: "Search the user's offline Local Document Vault (indexed PDFs, Markdown/Obsidian notes, LibreOffice/Office docs) and return cited snippets."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "query": { "type": "string", "description": "Question or keywords to look up in the local document vault." },
+                    "collection_id": { "type": "string", "description": "Optional specific vault collection id." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum cited chunks to return (default 6)." }
+                }),
+                &["query"],
+            ),
+            risk: RiskLevel::Low,
+            domain: "filesystem".into(),
+            ready: true,
+        },
+        ToolDef {
+            name: "git.worktree".into(),
+            description: "List, create, or remove isolated Git worktrees so autonomous coding tasks can edit in a separate branch without disturbing the main working tree."
+                .into(),
+            schema: schema(
+                serde_json::json!({
+                    "action": { "type": "string", "enum": ["list", "create", "remove"], "description": "Worktree action." },
+                    "project_root": { "type": "string", "description": "Absolute path to the git repository." },
+                    "branch": { "type": "string", "description": "New branch name (required for create)." },
+                    "worktree_path": { "type": "string", "description": "Worktree directory path (optional for create, required for remove)." }
+                }),
+                &["action", "project_root"],
+            ),
+            risk: RiskLevel::Moderate,
+            domain: "git".into(),
+            ready: true,
+        },
     ]
 }
 
@@ -946,10 +1185,14 @@ pub enum PermDecision {
 
 /// Map a tool name to its permission domain.
 fn tool_domain(tool: &str) -> &str {
-    if tool.starts_with("project.") || tool.starts_with("build.") || tool.starts_with("test.") || tool.starts_with("document.") {
+    if tool.starts_with("project.") || tool.starts_with("build.") || tool.starts_with("test.") || tool.starts_with("document.") || tool.starts_with("rag.") {
         "filesystem"
     } else if tool.starts_with("terminal.") {
         "shell"
+    } else if tool.starts_with("computer.") || tool.starts_with("code.") {
+        "sandbox"
+    } else if tool.starts_with("system.") || tool.starts_with("screen.") || tool.starts_with("clipboard.") || tool.starts_with("desktop.") || tool.starts_with("audio.") {
+        "desktop"
     } else if tool.starts_with("git.") {
         "git"
     } else if tool.starts_with("mcp.") {
@@ -2031,6 +2274,98 @@ fn tool_execute_blocking(
         "phone.call_hangup" => {
             let call_sid = arg_str(&args, "call_sid")?;
             crate::integrations::twilio::call_hangup(&app, &call_sid)
+        },
+        // Agent's Own Private Computer (sandbox domain)
+        "computer.exec" => {
+            let script = arg_str(&args, "script")?;
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let allow_network = args.get("allow_network").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::computer::computer_exec(&app, &script, cwd, timeout, allow_network)
+        },
+        "computer.read" => {
+            let path = arg_str(&args, "path")?;
+            crate::computer::computer_read(&app, &path)
+        },
+        "computer.write" => {
+            let path = arg_str(&args, "path")?;
+            let content = arg_str(&args, "content")?;
+            crate::computer::computer_write(&app, &path, &content)
+        },
+        "computer.list" => {
+            let path = args.get("path").and_then(|v| v.as_str());
+            crate::computer::computer_list(&app, path)
+        },
+        "code.run_python" => {
+            let code = arg_str(&args, "code")?;
+            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64());
+            crate::computer::run_python_sandbox(&app, &code, timeout)
+        },
+        // Strictly Local Host Computer Control (desktop domain)
+        "system.run_program" => {
+            let program = arg_str(&args, "program")?;
+            let prog_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64());
+            crate::computer::host_run_program(&program, &prog_args, cwd, detach, timeout)
+        },
+        "system.libreoffice" => {
+            let action = arg_str(&args, "action")?;
+            let input_path = args.get("input_path").and_then(|v| v.as_str());
+            let output_path = args.get("output_path").and_then(|v| v.as_str());
+            let title = args.get("title").and_then(|v| v.as_str());
+            let content = args.get("content").and_then(|v| v.as_str());
+            let format = args.get("format").and_then(|v| v.as_str());
+            let open_after = args.get("open_after").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::computer::host_libreoffice(&app, &action, input_path, output_path, title, content, format, open_after)
+        },
+        "system.package" => {
+            let manager = arg_str(&args, "manager")?;
+            let action = arg_str(&args, "action")?;
+            let packages: Vec<String> = args
+                .get("packages")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            crate::computer::host_package(&manager, &action, &packages)
+        },
+        "system.cleanup" => {
+            let target = arg_str(&args, "target")?;
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::computer::host_cleanup(&app, &target, apply)
+        },
+        "screen.capture" => crate::computer::host_screen_capture(&app),
+        "clipboard.read" => crate::computer::host_clipboard_read(),
+        "clipboard.write" => {
+            let text = arg_str(&args, "text")?;
+            crate::computer::host_clipboard_write(&text)
+        },
+        "audio.transcribe_file" => {
+            let path = arg_str(&args, "path")?;
+            crate::computer::host_audio_transcribe_file(&app, &path)
+        },
+        "desktop.open" => {
+            let target = arg_str(&args, "target")?;
+            crate::computer::host_desktop_open(&target)
+        },
+        "rag.search_docs" => {
+            let query = arg_str(&args, "query")?;
+            let col = args.get("collection_id").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            let hits = crate::rag::search_sync(&app, &query, col, limit)?;
+            serde_json::to_value(hits).map_err(|e| e.to_string())
+        },
+        "git.worktree" => {
+            let action = arg_str(&args, "action")?;
+            let project_root = arg_str(&args, "project_root")?;
+            let branch = args.get("branch").and_then(|v| v.as_str());
+            let wt_path = args.get("worktree_path").and_then(|v| v.as_str());
+            crate::computer::host_git_worktree(&action, &project_root, branch, wt_path)
         },
         _ => Err(format!("tool '{}' has no dispatcher", tool)),
     }

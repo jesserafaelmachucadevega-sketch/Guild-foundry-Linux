@@ -471,6 +471,7 @@ fn emit_progress(app: &tauri::AppHandle, p: &DownloadProgress) {
     let _ = app.emit("model://download-progress", p);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download(
     app: &tauri::AppHandle,
     job_id: &str,

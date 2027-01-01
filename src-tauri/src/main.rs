@@ -6,14 +6,16 @@
 // The web frontend owns presentation and application state. The frontend NEVER
 // receives unrestricted filesystem/shell/credential/process capabilities.
 //
-// Phase modules land in build order (CHECKLIST.md). Only Phase 1 modules are
-// declared here so far: db, os_info, settings.
+// Phase modules land in build order (CHECKLIST.md). All landed modules are
+// declared here; the phased build order is tracked in CHECKLIST.md.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
+mod arena;
 mod build;
 mod commandcode;
+mod computer;
 mod cost;
 mod db;
 mod diagnostics;
@@ -32,9 +34,11 @@ mod mobile;
 mod os_info;
 mod playbooks;
 mod providers;
+mod rag;
 mod research;
 mod scheduler;
 mod secrets;
+mod skills;
 mod avatar;
 mod suggestions;
 mod security;
@@ -47,7 +51,7 @@ mod ratelimit;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[tauri::command]
 fn window_set_compact(window: tauri::WebviewWindow, compact: bool) -> Result<(), String> {
@@ -79,8 +83,9 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let icon = tauri::image::Image::from_path(&icon_path)?;
 
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
+    let quick_ask = MenuItem::with_id(app, "quick-ask", "Quick Ask", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &quick_ask, &quit])?;
 
     let _tray = TrayIconBuilder::new()
         .icon(icon)
@@ -93,6 +98,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            "quick-ask" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+                let _ = app.emit("app://quick-ask", ());
             }
             _ => {}
         })
@@ -136,6 +148,14 @@ fn main() {
                         e
                     ))));
                 }
+            }
+            // Phase 5: initialize the managed agent/builder SQLite connection
+            // once at startup so commands don't reopen/migrate per invocation.
+            if let Err(e) = agents::init_agent_db(app.handle()) {
+                return Err(Box::new(std::io::Error::other(format!(
+                    "agent database init failed: {}",
+                    e
+                ))));
             }
             if let Err(e) = build_tray(app.handle()) {
                 eprintln!("tray setup failed: {}", e);
@@ -394,6 +414,23 @@ fn main() {
             suggestions::suggestions_accept,
             suggestions::suggestions_dismiss,
             suggestions::suggestions_clear,
+            // Phase 21 — Local computer control, Agent's own computer, RAG vault, Blind Arena, Slash Skills
+            computer::computer_status,
+            computer::computer_reset,
+            computer::screen_capture_now,
+            computer::clipboard_read_now,
+            computer::clipboard_write_now,
+            rag::rag_add_folder,
+            rag::rag_list_collections,
+            rag::rag_remove_collection,
+            rag::rag_search,
+            rag::rag_reindex,
+            arena::arena_record_match,
+            arena::arena_leaderboard,
+            arena::arena_clear,
+            skills::skills_list,
+            skills::skills_save,
+            skills::skills_delete,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Guild Foundry AI")
