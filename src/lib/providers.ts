@@ -39,6 +39,8 @@ export interface ProviderSummary {
   has_key: boolean;
   status: 'idle' | 'connected' | 'error';
   last_error_code?: string;
+  last_error_detail?: string;
+  last_error_url?: string;
   last_check_at?: number;
 }
 
@@ -67,6 +69,8 @@ export interface HandshakeReport {
   detail: string;
   latency_ms: number;
   models_found: number;
+  /** Exact normalized handshake URL (secrets redacted), when a request was made. */
+  request_url?: string;
   capabilities?: {
     tool_calling: boolean;
     vision: boolean;
@@ -138,3 +142,88 @@ export const deleteProvider = (providerId: string): Promise<void> =>
 
 export const suggestModel = (task: string): Promise<RouterSuggestion> =>
   invoke<RouterSuggestion>('provider_router_suggest', { task });
+
+function isLoopbackHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0';
+}
+
+/** Mirrors `normalize_base_url` in src-tauri/src/providers.rs so the UI preview
+ *  shows the exact URL the backend will call. */
+export function normalizeProviderBaseUrl(raw: string, kind: ProviderKind): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (!candidate.includes('://')) {
+    const hostPort = candidate.split('/')[0];
+    const lastColon = hostPort.lastIndexOf(':');
+    const maybePort = lastColon > 0 ? hostPort.slice(lastColon + 1) : '';
+    const host = lastColon > 0 && /^\d+$/.test(maybePort) ? hostPort.slice(0, lastColon) : hostPort;
+    const local =
+      isLoopbackHost(host) || ['11434', '1234', '8080', '8000', '1337'].includes(maybePort);
+    candidate = `${local ? 'http' : 'https'}://${candidate}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return trimmed;
+  url.username = '';
+  url.password = '';
+  url.hash = '';
+  let segs = url.pathname.split('/').filter((s) => s.trim().length > 0);
+  segs = segs.filter((s, i) => i === 0 || s !== segs[i - 1]);
+  const n = segs.length;
+  if (n >= 2 && segs[n - 2] === 'chat' && segs[n - 1] === 'completions') segs.splice(-2);
+  else if (n >= 2 && segs[n - 2] === 'api' && (segs[n - 1] === 'tags' || segs[n - 1] === 'chat')) segs.splice(-2);
+  else if (n >= 1 && ['completions', 'messages', 'models', 'tags', 'chat'].includes(segs[n - 1])) segs.pop();
+  if (segs.length === 0) {
+    const host = url.hostname.toLowerCase();
+    if (kind === 'openai' && (host === 'api.openai.com' || host === 'openai.com')) {
+      segs.push('v1');
+    } else if (kind === 'openrouter' && host.endsWith('openrouter.ai')) {
+      segs.push('api', 'v1');
+    } else if (kind === 'google' && host.endsWith('generativelanguage.googleapis.com')) {
+      segs.push('v1beta');
+    }
+  }
+  const path = segs.length ? `/${segs.join('/')}` : '';
+  return `${url.protocol}//${url.host}${path}${url.search}`;
+}
+
+/** Mirrors `join_url` in src-tauri/src/providers.rs (slash handling, shared
+ *  version-segment dedupe, query merging). */
+export function joinProviderUrl(base: string, path: string): string {
+  const trimmedBase = base.trim();
+  const rawPath = path.trim();
+  if (!trimmedBase) return '';
+  const fallback = () => {
+    if (!rawPath) return trimmedBase.replace(/\/+$/, '');
+    return `${trimmedBase.replace(/\/+$/, '')}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`;
+  };
+  let url: URL;
+  try {
+    url = new URL(trimmedBase);
+  } catch {
+    return fallback();
+  }
+  if (/^https?:\/\//i.test(rawPath)) return rawPath;
+  const withoutFrag = rawPath.split('#')[0];
+  const [pathPart, queryPart] = withoutFrag.split('?');
+  const baseSegs = url.pathname.split('/').filter((s) => s.length > 0);
+  const pathSegs = pathPart.split('/').filter((s) => s.length > 0);
+  const last = baseSegs[baseSegs.length - 1];
+  if (last && pathSegs.length > 0 && last === pathSegs[0] && /^v\d/i.test(last)) {
+    pathSegs.shift();
+  }
+  const combined = [...baseSegs, ...pathSegs];
+  url.pathname = combined.length ? `/${combined.join('/')}` : '/';
+  if (queryPart) {
+    const existing = url.search.replace(/^\?/, '');
+    url.search = existing ? `?${existing}&${queryPart}` : `?${queryPart}`;
+  }
+  url.hash = '';
+  return url.toString();
+}

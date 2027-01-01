@@ -22,6 +22,28 @@ export interface McpServerView {
   args: string[];
   env: Record<string, string>;
   headers: Record<string, string>;
+  secret_env_keys?: string[];
+  secret_header_keys?: string[];
+}
+
+export interface ComposioSetup {
+  server_id: string;
+  name: string;
+  auth_url: string | null;
+  state: string | null;
+  oauth_connected: boolean;
+  already_connected: boolean;
+  message: string;
+}
+
+export interface OAuthCallbackResult {
+  ok: boolean;
+  expires_in: number | null;
+}
+
+export interface McpConfigInfo {
+  path: string;
+  server_count: number;
 }
 
 export interface McpServerInput {

@@ -51,6 +51,8 @@ static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 fn http() -> &'static reqwest::Client {
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent("guild-foundry-ai/0.2 (+https://guildfoundry.ai)")
             .build()
             .expect("failed to build HTTP client")
     })
@@ -108,6 +110,10 @@ pub struct ProviderSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    last_error_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_check_at: Option<i64>,
 }
 
@@ -150,6 +156,8 @@ pub struct HandshakeReport {
     detail: String,
     latency_ms: u64,
     models_found: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<Capabilities>,
 }
@@ -264,6 +272,7 @@ struct ProviderCfg {
 }
 
 /// Normalized model parsed from a provider's model listing.
+#[derive(Debug)]
 struct RawModel {
     id: String,
     name: String,
@@ -288,11 +297,18 @@ const KNOWN_KINDS: &[&str] = &[
     "custom",
 ];
 
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+    )
+}
+
 fn is_loopback_url(base: &str) -> bool {
     reqwest::Url::parse(base)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .map(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        .map(|h| is_loopback_host(&h))
         .unwrap_or(false)
 }
 
@@ -320,6 +336,160 @@ fn default_models_path(kind: &str) -> &'static str {
         "command-code" => "",
         _ => "/models",
     }
+}
+
+/// True for version-looking path segments such as `v1`, `v1beta`, `v2alpha1`.
+fn is_version_segment(seg: &str) -> bool {
+    let s = seg.to_ascii_lowercase();
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty()
+}
+
+/// Remove a pasted full-endpoint suffix so a complete API URL can be used as a
+/// base URL (e.g. `.../v1/chat/completions` -> `.../v1`, `.../api/tags` -> root).
+fn strip_endpoint_suffix(segs: &mut Vec<String>) {
+    let last: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
+    let tail: &[&str] = match last.as_slice() {
+        [.., "chat", "completions"] => &["chat", "completions"],
+        [.., "api", "tags"] => &["api", "tags"],
+        [.., "api", "chat"] => &["api", "chat"],
+        [.., "chat", "completions", _] => &[],
+        [.., "completions"] => &["completions"],
+        [.., "messages"] => &["messages"],
+        [.., "models"] => &["models"],
+        [.., "tags"] => &["tags"],
+        [.., "chat"] => &["chat"],
+        _ => &[],
+    };
+    for _ in 0..tail.len() {
+        let _ = segs.pop();
+    }
+}
+
+/// Normalize and validate a provider base URL:
+/// - trims whitespace, adds a scheme when the user omitted one (http for
+///   loopback/local servers, https everywhere else)
+/// - rejects schemes other than http/https
+/// - collapses duplicate slashes and removes trailing slashes
+/// - removes pasted endpoint suffixes (`/models`, `/chat/completions`, ...)
+/// - preserves query strings (e.g. `api-version=...`) and drops fragments
+/// - fills in the API root (`/v1`) for well-known hosts that require it
+///
+/// Returns the normalized URL without a trailing slash (unless it has a query).
+fn normalize_base_url(raw: &str, kind: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("base_url is required".to_string());
+    }
+    let mut candidate = trimmed.to_string();
+    if !candidate.contains("://") {
+        let host_port = candidate.split('/').next().unwrap_or("");
+        let host_only = host_port
+            .rsplit_once(':')
+            .map(|(h, p)| {
+                if p.chars().all(|c| c.is_ascii_digit()) { h } else { host_port }
+            })
+            .unwrap_or(host_port);
+        let scheme = if is_loopback_host(host_only) { "http" } else { "https" };
+        candidate = format!("{}://{}", scheme, candidate);
+    }
+    let mut url = reqwest::Url::parse(&candidate)
+        .map_err(|e| format!("'{}' is not a valid URL: {}", trimmed, e))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "unsupported URL scheme '{}' — use http:// or https://",
+                other
+            ))
+        }
+    }
+    if url.host_str().map(|h| h.trim().is_empty()).unwrap_or(true) {
+        return Err(format!("'{}' has no host", trimmed));
+    }
+    url.set_fragment(None);
+    // Never keep embedded credentials in a stored/displayed base URL.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+
+    let mut segs: Vec<String> = url
+        .path_segments()
+        .map(|ps| {
+            ps.filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    // Collapse accidental duplicate consecutive segments (e.g. /v1/v1).
+    segs.dedup();
+    strip_endpoint_suffix(&mut segs);
+
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if segs.is_empty() {
+        if kind == "openai" && (host.ends_with("api.openai.com") || host == "openai.com") {
+            segs.push("v1".to_string());
+        } else if kind == "openrouter" && host.ends_with("openrouter.ai") {
+            segs.push("api".to_string());
+            segs.push("v1".to_string());
+        } else if kind == "google" && host.ends_with("generativelanguage.googleapis.com") {
+            segs.push("v1beta".to_string());
+        }
+    }
+    let path = if segs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segs.join("/"))
+    };
+    url.set_path(&path);
+
+    let mut out = url.to_string();
+    // Strip a lone trailing slash while preserving any `?query`.
+    if let Some(qi) = out.find('?') {
+        let (p, q) = out.split_at(qi);
+        out = format!("{}{}", p.trim_end_matches('/'), q);
+    } else {
+        out = out.trim_end_matches('/').to_string();
+    }
+    Ok(out)
+}
+
+/// Normalize a models path: ensure one leading slash, collapse `//`, apply
+/// provider-specific rules (Anthropic's API always lives under `/v1`).
+fn normalize_models_path(kind: &str, raw: &str) -> String {
+    let mut p = raw.trim().to_string();
+    if p.is_empty() {
+        return default_models_path(kind).to_string();
+    }
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    while p.contains("//") {
+        p = p.replace("//", "/");
+    }
+    if kind == "anthropic" && !p.starts_with("/v1/") {
+        if p == "/models" {
+            p = "/v1/models".to_string();
+        } else if let Some(rest) = p.strip_prefix("/models?") {
+            p = format!("/v1/models?{}", rest);
+        }
+    }
+    p
+}
+
+fn normalize_provider_endpoints(
+    kind: &str,
+    base_url: &str,
+    models_path: &str,
+) -> Result<(String, String), String> {
+    let base = normalize_base_url(base_url, kind)?;
+    let path = normalize_models_path(kind, models_path);
+    if !path.starts_with('/') {
+        return Err(format!("models_path '{}' must start with '/'", models_path));
+    }
+    Ok((base, path))
 }
 
 fn provider_key_name(id: &str) -> String {
@@ -373,34 +543,120 @@ fn ensure_provider_columns(conn: &Connection) -> rusqlite::Result<()> {
     add("models_path", "models_path TEXT NOT NULL DEFAULT ''")?;
     add("status", "status TEXT NOT NULL DEFAULT 'idle'")?;
     add("last_error_code", "last_error_code TEXT")?;
+    add("last_error_detail", "last_error_detail TEXT")?;
+    add("last_error_url", "last_error_url TEXT")?;
     add("last_check_at", "last_check_at INTEGER")?;
     Ok(())
 }
 
 fn load_provider(app: &tauri::AppHandle, id: &str) -> Result<ProviderCfg, String> {
     let conn = open_db(app)?;
-    conn.query_row(
-        "SELECT id, kind, base_url, COALESCE(models_path,'') FROM providers WHERE id = ?1",
-        params![id],
-        |row| {
-            Ok(ProviderCfg {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                base_url: row.get(2)?,
-                models_path: row.get(3)?,
-            })
-        },
-    )
-    .map_err(|_| format!("unknown provider: {}", id))
+    let (id, kind, base_raw, path_raw): (String, String, String, String) = conn
+        .query_row(
+            "SELECT id, kind, base_url, COALESCE(models_path,'') FROM providers WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| format!("unknown provider: {}", id))?;
+    // Normalize legacy rows on read too, so previously saved URLs (trailing
+    // slashes, duplicated /v1, pasted full endpoints) heal without re-saving.
+    let (base_url, models_path) =
+        if kind == "command-code" || kind == "gguf" {
+            (base_raw, path_raw)
+        } else {
+            let base = normalize_base_url(&base_raw, &kind).unwrap_or(base_raw);
+            let path = normalize_models_path(&kind, &path_raw);
+            (base, path)
+        };
+    Ok(ProviderCfg {
+        id,
+        kind,
+        base_url,
+        models_path,
+    })
 }
 
+/// Join a base URL and a path robustly:
+/// - handles trailing/leading slashes and duplicate slashes
+/// - avoids duplicating a shared version segment (`/v1` + `/v1/models`)
+/// - keeps query parameters from both base and path, and drops fragments
 fn join_url(base: &str, path: &str) -> String {
-    format!("{}{}", base.trim_end_matches('/'), path)
+    let trimmed_base = base.trim();
+    let raw_path = path.trim();
+    let fallback = || {
+        let p = if raw_path.is_empty() {
+            String::new()
+        } else if raw_path.starts_with('/') {
+            raw_path.to_string()
+        } else {
+            format!("/{}", raw_path)
+        };
+        format!("{}{}", trimmed_base.trim_end_matches('/'), p)
+    };
+    let Ok(mut url) = reqwest::Url::parse(trimmed_base) else {
+        return fallback();
+    };
+    if raw_path.starts_with("http://") || raw_path.starts_with("https://") {
+        return raw_path.to_string();
+    }
+    let (path_part, query_part, frag_part) = {
+        let (before_frag, frag) = match raw_path.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (raw_path, None),
+        };
+        let (p, q) = match before_frag.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (before_frag, None),
+        };
+        (p, q, frag)
+    };
+
+    let mut combined: Vec<String> = url
+        .path_segments()
+        .map(|ps| {
+            ps.filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut path_segs: Vec<String> = path_part
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    // Dedupe a shared version segment at the join boundary, e.g.
+    // base `.../v1` + path `/v1/models` -> `.../v1/models`.
+    if let (Some(last), Some(first)) = (combined.last(), path_segs.first()) {
+        if last == first && is_version_segment(last) {
+            path_segs.remove(0);
+        }
+    }
+    combined.extend(path_segs);
+    let joined_path = if combined.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", combined.join("/"))
+    };
+    url.set_path(&joined_path);
+
+    if let Some(q) = query_part.filter(|q| !q.is_empty()) {
+        let next_q = match url.query() {
+            Some(existing) if !existing.is_empty() => format!("{}&{}", existing, q),
+            _ => q.to_string(),
+        };
+        url.set_query(Some(&next_q));
+    }
+    if let Some(f) = frag_part {
+        url.set_fragment(Some(f));
+    } else {
+        url.set_fragment(None);
+    }
+    url.to_string()
 }
 
 fn with_query(base: &str, pairs: &[(&str, &str)]) -> Result<String, String> {
     let mut url =
-        reqwest::Url::parse(base).map_err(|e| format!("invalid URL '{}': {}", base, e))?;
+        reqwest::Url::parse(base).map_err(|e| format!("invalid URL '{}': {}", display_url(base), e))?;
     {
         let mut q = url.query_pairs_mut();
         for (k, v) in pairs {
@@ -408,6 +664,58 @@ fn with_query(base: &str, pairs: &[(&str, &str)]) -> Result<String, String> {
         }
     }
     Ok(url.to_string())
+}
+
+/// URL safe to show in the UI and error messages: credentials, fragments and
+/// sensitive query values (key/token/secret/auth/signature) are removed.
+fn display_url(raw: &str) -> String {
+    if let Ok(mut url) = reqwest::Url::parse(raw) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_fragment(None);
+        if url.query().is_some() {
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    let sensitive = [
+                        "key", "token", "secret", "password", "passwd", "auth", "sig",
+                        "signature",
+                    ]
+                    .iter()
+                    .any(|s| kl.contains(s));
+                    (
+                        k.into_owned(),
+                        if sensitive {
+                            "[REDACTED]".to_string()
+                        } else {
+                            v.into_owned()
+                        },
+                    )
+                })
+                .collect();
+            url.set_query(None);
+            let mut q = url.query_pairs_mut();
+            for (k, v) in pairs {
+                q.append_pair(&k, &v);
+            }
+        }
+        url.to_string()
+    } else {
+        crate::security::scrub_secrets(raw)
+    }
+}
+
+fn body_excerpt(body: &str, max: usize) -> String {
+    let cleaned = crate::security::scrub_secrets(body);
+    let flat = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max).collect();
+        out.push('…');
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,8 +746,10 @@ fn server_message(body: &str) -> Option<String> {
     None
 }
 
-/// (raw_code, layman, detail) for an HTTP failure.
-fn http_error(status: u16, body: &str) -> (String, String, String) {
+/// (raw_code, layman, detail) for an HTTP failure. The detail always carries
+/// the HTTP status, the exact normalized request URL (secrets redacted), the
+/// server's own message when present, and a scrubbed response-body excerpt.
+fn http_error(status: u16, body: &str, method: &str, url: &str) -> (String, String, String) {
     let layman = match status {
         400 => "Bad Request",
         401 => "API Key Incorrect",
@@ -453,8 +763,138 @@ fn http_error(status: u16, body: &str) -> (String, String, String) {
         504 => "Gateway Timeout",
         _ => "Request Failed",
     };
-    let detail = server_message(body).unwrap_or_else(|| layman.to_string());
+    let disp = display_url(url);
+    let excerpt = body_excerpt(body, 300);
+    let detail = match server_message(body) {
+        Some(msg) => {
+            let msg = crate::security::scrub_secrets(&msg);
+            if excerpt.is_empty() || excerpt.contains(msg.trim()) {
+                format!("{} {} → HTTP {}: {}", method, disp, status, msg)
+            } else {
+                format!(
+                    "{} {} → HTTP {}: {} — body: {}",
+                    method, disp, status, msg, excerpt
+                )
+            }
+        }
+        None if !excerpt.is_empty() => {
+            format!("{} {} → HTTP {} — body: {}", method, disp, status, excerpt)
+        }
+        None => format!("{} {} → HTTP {} (empty response body)", method, disp, status),
+    };
     (status.to_string(), layman.to_string(), detail)
+}
+
+type ErrorTriple = (String, String, String);
+type HandshakeHeaders = Vec<(&'static str, String)>;
+
+/// Headers for the handshake (models listing) request, per provider family.
+fn handshake_auth_headers(
+    kind: &str,
+    key: Option<&str>,
+    base_url: &str,
+) -> Result<HandshakeHeaders, ErrorTriple> {
+    let missing = || {
+        (
+            "NO_KEY".to_string(),
+            "API Key Missing".to_string(),
+            "Add an API key for this provider before connecting.".to_string(),
+        )
+    };
+    let k = key.map(|s| s.trim()).filter(|s| !s.is_empty());
+    match kind {
+        "anthropic" => {
+            let k = k.ok_or_else(missing)?;
+            Ok(vec![
+                ("x-api-key", k.to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ])
+        }
+        "google" => {
+            // Google reserves Authorization: Bearer for OAuth2; the API key
+            // belongs in x-goog-api-key (never in the URL query string).
+            let k = k.ok_or_else(missing)?;
+            Ok(vec![("x-goog-api-key", k.to_string())])
+        }
+        "azure-openai" => {
+            let k = k.ok_or_else(missing)?;
+            Ok(vec![("api-key", k.to_string())])
+        }
+        "ollama" => Ok(vec![]),
+        _ => {
+            // Local OpenAI-compatible servers (LM Studio, Jan, llama.cpp, vLLM)
+            // do not require an API key when hosted on loopback.
+            if let Some(k) = k {
+                Ok(vec![("Authorization", format!("Bearer {}", k))])
+            } else if is_loopback_url(base_url) {
+                Ok(vec![])
+            } else {
+                Err(missing())
+            }
+        }
+    }
+}
+
+/// Validate + parse a 2xx handshake response body. A 200 response that is not
+/// JSON, or JSON in an unexpected shape, is an explicit error — never a silent
+/// "connected with 0 models".
+fn parse_handshake_body(
+    kind: &str,
+    method: &str,
+    url: &str,
+    status: u16,
+    body_text: &str,
+) -> Result<(Vec<RawModel>, serde_json::Value), (String, String, String)> {
+    let disp = display_url(url);
+    if body_text.trim().is_empty() {
+        return Err((
+            "BAD_RESPONSE".to_string(),
+            "Empty response from provider".to_string(),
+            format!(
+                "{} {} returned HTTP {} with an empty body.",
+                method, disp, status
+            ),
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(body_text).map_err(|e| {
+        (
+            "BAD_JSON".to_string(),
+            "Invalid response from provider".to_string(),
+            format!(
+                "{} {} returned HTTP {} but the body was not valid JSON ({}). Body: {}",
+                method,
+                disp,
+                status,
+                e,
+                body_excerpt(body_text, 200)
+            ),
+        )
+    })?;
+    if json.get("error").is_some() && json.get("data").is_none() && json.get("models").is_none() {
+        let msg = server_message(body_text)
+            .map(|m| crate::security::scrub_secrets(&m))
+            .unwrap_or_else(|| body_excerpt(body_text, 200));
+        return Err((
+            "PROVIDER_ERROR".to_string(),
+            "Provider returned an error".to_string(),
+            format!("{} {} → HTTP {}: {}", method, disp, status, msg),
+        ));
+    }
+    match parse_models_checked(kind, &json) {
+        Ok(models) => Ok((models, json)),
+        Err(e) => Err((
+            "BAD_RESPONSE".to_string(),
+            "Unexpected response from provider".to_string(),
+            format!(
+                "{} {} returned HTTP {} but the model list could not be parsed: {}. Body: {}",
+                method,
+                disp,
+                status,
+                e,
+                body_excerpt(body_text, 200)
+            ),
+        )),
+    }
 }
 
 /// (raw_code, layman, detail) for a transport-level failure.
@@ -538,7 +978,7 @@ pub fn provider_list(app: tauri::AppHandle) -> Result<Vec<ProviderSummary>, Stri
     let mut stmt = conn
         .prepare(
             "SELECT id, name, kind, base_url, COALESCE(models_path,''), \
-             COALESCE(status,'idle'), last_error_code, last_check_at \
+             COALESCE(status,'idle'), last_error_code, last_error_detail, last_error_url, last_check_at \
              FROM providers ORDER BY name",
         )
         .map_err(|e| e.to_string())?;
@@ -552,15 +992,35 @@ pub fn provider_list(app: tauri::AppHandle) -> Result<Vec<ProviderSummary>, Stri
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for r in rows {
-        let (id, name, kind, base_url, models_path, status, last_error_code, last_check_at) =
-            r.map_err(|e| e.to_string())?;
+        let (
+            id,
+            name,
+            kind,
+            base_url,
+            models_path,
+            status,
+            last_error_code,
+            last_error_detail,
+            last_error_url,
+            last_check_at,
+        ) = r.map_err(|e| e.to_string())?;
         let has_key = crate::secrets::keyring_get(&provider_key_name(&id)).is_some();
+        let (base_url, models_path) = if kind == "command-code" || kind == "gguf" {
+            (base_url, models_path)
+        } else {
+            (
+                normalize_base_url(&base_url, &kind).unwrap_or(base_url),
+                normalize_models_path(&kind, &models_path),
+            )
+        };
         out.push(ProviderSummary {
             id,
             name,
@@ -570,6 +1030,8 @@ pub fn provider_list(app: tauri::AppHandle) -> Result<Vec<ProviderSummary>, Stri
             has_key,
             status,
             last_error_code,
+            last_error_detail,
+            last_error_url,
             last_check_at,
         });
     }
@@ -605,6 +1067,9 @@ pub fn provider_upsert(
         // stays well-formed for the shared provider UI.
         base_url = default_base_url(&kind).to_string();
         models_path = String::new();
+    } else if kind == "gguf" {
+        base_url.clear();
+        models_path.clear();
     } else {
         if base_url.is_empty() {
             base_url = default_base_url(&kind).to_string();
@@ -612,14 +1077,10 @@ pub fn provider_upsert(
         if base_url.is_empty() {
             return Err("base_url is required for this provider kind".to_string());
         }
-        reqwest::Url::parse(&base_url)
+        let (norm_base, norm_path) = normalize_provider_endpoints(&kind, &base_url, &models_path)
             .map_err(|e| format!("invalid base_url '{}': {}", base_url, e))?;
-        if models_path.is_empty() {
-            models_path = default_models_path(&kind).to_string();
-        }
-        if !models_path.starts_with('/') {
-            models_path = format!("/{}", models_path);
-        }
+        base_url = norm_base;
+        models_path = norm_path;
     }
 
     let id = match id {
@@ -633,7 +1094,9 @@ pub fn provider_upsert(
          VALUES (?1, ?2, ?3, ?4, ?5, 'idle', 1)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name, kind = excluded.kind,
-           base_url = excluded.base_url, models_path = excluded.models_path",
+           base_url = excluded.base_url, models_path = excluded.models_path,
+           status = 'idle', last_error_code = NULL, last_error_detail = NULL,
+           last_error_url = NULL, last_check_at = NULL",
         params![id, name, kind, base_url, models_path],
     )
     .map_err(|e| e.to_string())?;
@@ -646,11 +1109,17 @@ pub fn provider_upsert(
     }
 
     let has_key = crate::secrets::keyring_get(&provider_key_name(&id)).is_some();
-    let (status, last_error_code, last_check_at): (String, Option<String>, Option<i64>) = conn
+    let (status, last_error_code, last_error_detail, last_error_url, last_check_at): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    ) = conn
         .query_row(
-            "SELECT COALESCE(status,'idle'), last_error_code, last_check_at FROM providers WHERE id = ?1",
+            "SELECT COALESCE(status,'idle'), last_error_code, last_error_detail, last_error_url, last_check_at FROM providers WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .map_err(|e| e.to_string())?;
     Ok(ProviderSummary {
@@ -662,6 +1131,8 @@ pub fn provider_upsert(
         has_key,
         status,
         last_error_code,
+        last_error_detail,
+        last_error_url,
         last_check_at,
     })
 }
@@ -685,6 +1156,34 @@ pub fn provider_delete(app: tauri::AppHandle, provider_id: String) -> Result<(),
 // Handshake.
 // ---------------------------------------------------------------------------
 
+fn models_endpoint_url(cfg: &ProviderCfg) -> Result<String, (String, String, String)> {
+    let base_for_join = if cfg.kind == "anthropic" {
+        anthropic_base(&cfg.base_url)
+    } else {
+        cfg.base_url.as_str()
+    };
+    let models_url = join_url(base_for_join, &cfg.models_path);
+    let finalized = if cfg.kind == "google" {
+        with_query(&models_url, &[("pageSize", "100")])
+    } else {
+        reqwest::Url::parse(&models_url)
+            .map(|u| u.to_string())
+            .map_err(|e| e.to_string())
+    };
+    finalized.map_err(|e| {
+        (
+            "BAD_URL".to_string(),
+            "Invalid endpoint URL".to_string(),
+            format!(
+                "Could not build the handshake URL from base '{}' + path '{}': {}",
+                display_url(&cfg.base_url),
+                cfg.models_path,
+                e
+            ),
+        )
+    })
+}
+
 /// Fetch + parse + store the model catalog. Updates provider status.
 /// Returns the parsed models on success, or (raw_code, layman, detail) on failure.
 async fn fetch_and_store_models(
@@ -692,26 +1191,16 @@ async fn fetch_and_store_models(
     cfg: &ProviderCfg,
 ) -> Result<Vec<RawModel>, (String, String, String)> {
     let key = crate::secrets::keyring_get(&provider_key_name(&cfg.id));
-    let base_for_join = if cfg.kind == "anthropic" {
-        anthropic_base(&cfg.base_url)
-    } else {
-        cfg.base_url.as_str()
+    let (base, path) = normalize_provider_endpoints(&cfg.kind, &cfg.base_url, &cfg.models_path)
+        .map_err(|e| ("BAD_URL".to_string(), "Invalid endpoint URL".to_string(), e))?;
+    let cfg = ProviderCfg {
+        id: cfg.id.clone(),
+        kind: cfg.kind.clone(),
+        base_url: base,
+        models_path: path,
     };
-    let models_url = join_url(base_for_join, &cfg.models_path);
-    let base_models_url = if cfg.kind == "google" {
-        with_query(&models_url, &[("pageSize", "100")])
-            .map_err(|e| ("BAD_URL".to_string(), "Invalid endpoint URL".to_string(), e))?
-    } else {
-        reqwest::Url::parse(&models_url)
-            .map_err(|e| {
-                (
-                    "BAD_URL".to_string(),
-                    "Invalid endpoint URL".to_string(),
-                    e.to_string(),
-                )
-            })?
-            .to_string()
-    };
+    let base_models_url = models_endpoint_url(&cfg)?;
+    let auth = handshake_auth_headers(&cfg.kind, key.as_deref(), &cfg.base_url)?;
 
     let mut all_models: Vec<RawModel> = Vec::new();
     let mut next_page_token: Option<String> = None;
@@ -726,55 +1215,8 @@ async fn fetch_and_store_models(
         };
 
         let mut req = http().get(&req_url);
-        match cfg.kind.as_str() {
-            "anthropic" => {
-                let k = key.as_deref().ok_or_else(|| {
-                    (
-                        "NO_KEY".to_string(),
-                        "API Key Missing".to_string(),
-                        "Add an API key for this provider before connecting.".to_string(),
-                    )
-                })?;
-                req = req
-                    .header("x-api-key", k)
-                    .header("anthropic-version", "2023-06-01");
-            }
-            "google" => {
-                let k = key.as_deref().ok_or_else(|| {
-                    (
-                        "NO_KEY".to_string(),
-                        "API Key Missing".to_string(),
-                        "Add an API key for this provider before connecting.".to_string(),
-                    )
-                })?;
-                // Use x-goog-api-key header (never Authorization: Bearer, which
-                // Google reserves for OAuth2 tokens, and never ?key= in URLs).
-                req = req.header("x-goog-api-key", k);
-            }
-            "azure-openai" => {
-                let k = key.as_deref().ok_or_else(|| {
-                    (
-                        "NO_KEY".to_string(),
-                        "API Key Missing".to_string(),
-                        "Add an Azure OpenAI API key before connecting.".to_string(),
-                    )
-                })?;
-                req = req.header("api-key", k);
-            }
-            "ollama" => {}
-            _ => {
-                // Local OpenAI-compatible servers (LM Studio, Jan, llama.cpp, vLLM)
-                // do not require an API key when hosted on loopback.
-                if let Some(k) = key.as_deref().filter(|s| !s.trim().is_empty()) {
-                    req = req.header("Authorization", format!("Bearer {}", k));
-                } else if !is_loopback_url(&cfg.base_url) {
-                    return Err((
-                        "NO_KEY".to_string(),
-                        "API Key Missing".to_string(),
-                        "Add an API key for this provider before connecting.".to_string(),
-                    ));
-                }
-            }
+        for (name, value) in &auth {
+            req = req.header(*name, value);
         }
 
         let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
@@ -783,29 +1225,52 @@ async fn fetch_and_store_models(
                 (
                     "ETIMEOUT".to_string(),
                     "Request timed out".to_string(),
-                    "The models endpoint did not answer within 30 seconds.".to_string(),
+                    format!(
+                        "GET {} did not answer within 30 seconds.",
+                        display_url(&req_url)
+                    ),
                 )
             })?
-            .map_err(|e| net_error(&e))?;
+            .map_err(|e| {
+                let (raw, layman, detail) = net_error(&e);
+                (
+                    raw,
+                    layman,
+                    format!("GET {} failed: {}", display_url(&req_url), detail),
+                )
+            })?;
 
         let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let (raw, layman, detail) = http_error(status.as_u16(), &body);
-            return Err((raw, layman, detail));
-        }
-        let body: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), resp.json())
+        let body_text = tokio::time::timeout(Duration::from_secs(30), resp.text())
             .await
             .map_err(|_| {
                 (
                     "ETIMEOUT".to_string(),
                     "Request timed out".to_string(),
-                    "Timed out reading the model list.".to_string(),
+                    format!(
+                        "Timed out reading the response body from GET {}.",
+                        display_url(&req_url)
+                    ),
                 )
             })?
-            .map_err(|e| net_error(&e))?;
-
-        all_models.extend(parse_models(&cfg.kind, &body));
+            .map_err(|e| {
+                let (raw, layman, detail) = net_error(&e);
+                (
+                    raw,
+                    layman,
+                    format!(
+                        "Could not read the response body from GET {}: {}",
+                        display_url(&req_url),
+                        detail
+                    ),
+                )
+            })?;
+        if !status.is_success() {
+            return Err(http_error(status.as_u16(), &body_text, "GET", &req_url));
+        }
+        let (models, body) =
+            parse_handshake_body(&cfg.kind, "GET", &req_url, status.as_u16(), &body_text)?;
+        all_models.extend(models);
         next_page_token = if cfg.kind == "google" {
             body.get("nextPageToken")
                 .and_then(|v| v.as_str())
@@ -819,7 +1284,7 @@ async fn fetch_and_store_models(
         }
     }
 
-    store_models(app, cfg, &all_models).map_err(|e| {
+    store_models(app, &cfg, &all_models).map_err(|e| {
         (
             "DB_ERROR".to_string(),
             "Could not save the model catalog".to_string(),
@@ -834,18 +1299,22 @@ fn mark_status(
     cfg: &ProviderCfg,
     ok: bool,
     raw_code: Option<&str>,
+    detail: Option<&str>,
+    url: Option<&str>,
 ) -> Result<(), String> {
     let conn = open_db(app)?;
     let now = chrono::Utc::now().timestamp_millis();
     if ok {
         conn.execute(
-            "UPDATE providers SET status='connected', last_error_code=NULL, last_check_at=?1 WHERE id=?2",
+            "UPDATE providers SET status='connected', last_error_code=NULL, last_error_detail=NULL, \
+             last_error_url=NULL, last_check_at=?1 WHERE id=?2",
             params![now, cfg.id],
         )
     } else {
         conn.execute(
-            "UPDATE providers SET status='error', last_error_code=?1, last_check_at=?2 WHERE id=?3",
-            params![raw_code, now, cfg.id],
+            "UPDATE providers SET status='error', last_error_code=?1, last_error_detail=?2, \
+             last_error_url=?3, last_check_at=?4 WHERE id=?5",
+            params![raw_code, detail, url, now, cfg.id],
         )
     }
     .map_err(|e| e.to_string())?;
@@ -865,7 +1334,7 @@ pub async fn provider_handshake(
     // Local GGUF files: no endpoint, no key — verify the file list instead.
     if cfg.kind == "gguf" {
         let n = crate::gguf::sync_models(&app).unwrap_or(0);
-        let _ = mark_status(&app, &cfg, true, None);
+        let _ = mark_status(&app, &cfg, true, None, None, None);
         return Ok(HandshakeReport {
             provider_id: cfg.id,
             ok: true,
@@ -878,6 +1347,7 @@ pub async fn provider_handshake(
             ),
             latency_ms: started.elapsed().as_millis() as u64,
             models_found: n,
+            request_url: None,
             capabilities: Some(Capabilities {
                 tool_calling: true,
                 vision: false,
@@ -892,7 +1362,7 @@ pub async fn provider_handshake(
             crate::commandcode::version().unwrap_or_else(|| "Command Code CLI".to_string());
         return match sync_commandcode_models(&app, &cfg) {
             Ok(n) => {
-                let _ = mark_status(&app, &cfg, true, None);
+                let _ = mark_status(&app, &cfg, true, None, None, None);
                 Ok(HandshakeReport {
                     provider_id: cfg.id,
                     ok: true,
@@ -907,6 +1377,7 @@ pub async fn provider_handshake(
                     ),
                     latency_ms: started.elapsed().as_millis() as u64,
                     models_found: n,
+                    request_url: None,
                     capabilities: Some(Capabilities {
                         tool_calling: true,
                         vision: false,
@@ -915,7 +1386,7 @@ pub async fn provider_handshake(
                 })
             }
             Err(e) => {
-                let _ = mark_status(&app, &cfg, false, Some("CLI"));
+                let _ = mark_status(&app, &cfg, false, Some("CLI"), Some(&e), None);
                 Ok(HandshakeReport {
                     provider_id: cfg.id,
                     ok: false,
@@ -925,29 +1396,53 @@ pub async fn provider_handshake(
                     detail: e,
                     latency_ms: started.elapsed().as_millis() as u64,
                     models_found: 0,
+                    request_url: None,
                     capabilities: None,
                 })
             }
         };
     }
 
-    // Step 1: validate configuration before any network use.
+    // Step 1: validate & normalize configuration before any network use.
     if !KNOWN_KINDS.contains(&cfg.kind.as_str()) {
         return Err(format!("unknown provider kind: {}", cfg.kind));
     }
-    if reqwest::Url::parse(&cfg.base_url).is_err() {
-        return Err(format!("invalid base_url: {}", cfg.base_url));
-    }
-    if !cfg.models_path.starts_with('/') {
-        return Err("models_path must start with '/'".to_string());
-    }
     let latency = || started.elapsed().as_millis() as u64;
+    let cfg = match normalize_provider_endpoints(&cfg.kind, &cfg.base_url, &cfg.models_path) {
+        Ok((base, path)) => ProviderCfg {
+            base_url: base,
+            models_path: path,
+            ..cfg
+        },
+        Err(e) => {
+            let detail = format!(
+                "Endpoint configuration is invalid: {}. Check the Endpoint URL and Models path.",
+                e
+            );
+            let _ = mark_status(&app, &cfg, false, Some("BAD_URL"), Some(&detail), None);
+            return Ok(HandshakeReport {
+                provider_id: cfg.id.clone(),
+                ok: false,
+                http_status: None,
+                raw_code: "BAD_URL".to_string(),
+                layman: "Invalid endpoint URL".to_string(),
+                detail,
+                latency_ms: latency(),
+                models_found: 0,
+                request_url: None,
+                capabilities: None,
+            });
+        }
+    };
+    let preview_url = models_endpoint_url(&cfg)
+        .ok()
+        .map(|u| display_url(&u));
 
     // Steps 2-3: verify endpoint + retrieve models. Steps 4-9: parse
     // capabilities, context limits, pricing from the listing.
     match fetch_and_store_models(&app, &cfg).await {
         Ok(models) => {
-            let _ = mark_status(&app, &cfg, true, None);
+            let _ = mark_status(&app, &cfg, true, None, None, None);
             let capabilities = Capabilities {
                 tool_calling: models.iter().any(|m| m.tools),
                 vision: models.iter().any(|m| m.vision),
@@ -960,17 +1455,26 @@ pub async fn provider_handshake(
                 raw_code: "200".to_string(),
                 layman: "Connected".to_string(),
                 detail: format!(
-                    "Endpoint verified; {} model{} cataloged.",
+                    "Endpoint verified: GET {}. {} model{} cataloged.",
+                    preview_url.as_deref().unwrap_or("(unknown URL)"),
                     models.len(),
                     if models.len() == 1 { "" } else { "s" }
                 ),
                 latency_ms: latency(),
                 models_found: models.len(),
+                request_url: preview_url,
                 capabilities: Some(capabilities),
             })
         }
         Err((raw, layman, detail)) => {
-            let _ = mark_status(&app, &cfg, false, Some(&raw));
+            let _ = mark_status(
+                &app,
+                &cfg,
+                false,
+                Some(&raw),
+                Some(&detail),
+                preview_url.as_deref(),
+            );
             let http_status: Option<u16> = raw.parse().ok();
             Ok(HandshakeReport {
                 provider_id: cfg.id,
@@ -981,6 +1485,7 @@ pub async fn provider_handshake(
                 detail,
                 latency_ms: latency(),
                 models_found: 0,
+                request_url: preview_url,
                 capabilities: None,
             })
         }
@@ -1027,6 +1532,54 @@ fn str_in(arr: &serde_json::Value, needle: &str) -> bool {
         })
     })
     .unwrap_or(false)
+}
+
+fn model_list_shape_error(body: &serde_json::Value, expected: &str) -> String {
+    let keys: Vec<String> = body
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    if keys.is_empty() {
+        format!("expected {}, got a non-object JSON value", expected)
+    } else {
+        format!("expected {}, got JSON keys [{}]", expected, keys.join(", "))
+    }
+}
+
+/// Validate the response shape, then normalize the model list. A 2xx response
+/// in an unexpected shape is an error instead of silently reporting 0 models.
+fn parse_models_checked(kind: &str, body: &serde_json::Value) -> Result<Vec<RawModel>, String> {
+    match kind {
+        "anthropic" => {
+            body.get("data").and_then(|v| v.as_array()).ok_or_else(|| {
+                model_list_shape_error(body, "an object with a `data` array (Anthropic format)")
+            })?;
+        }
+        "google" => {
+            body.get("models").and_then(|v| v.as_array()).ok_or_else(|| {
+                model_list_shape_error(body, "an object with a `models` array (Gemini format)")
+            })?;
+        }
+        "ollama" => {
+            body.get("models").and_then(|v| v.as_array()).ok_or_else(|| {
+                model_list_shape_error(body, "an object with a `models` array (Ollama format)")
+            })?;
+        }
+        _ => {
+            let arr = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .or_else(|| body.as_array())
+                .or_else(|| body.get("models").and_then(|v| v.as_array()));
+            if arr.is_none() {
+                return Err(model_list_shape_error(
+                    body,
+                    "a `data` array (OpenAI format), a `models` array, or a bare array",
+                ));
+            }
+        }
+    }
+    Ok(parse_models(kind, body))
 }
 
 fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
@@ -1128,7 +1681,8 @@ fn parse_models(kind: &str, body: &serde_json::Value) -> Vec<RawModel> {
             let arr_opt = body
                 .get("data")
                 .and_then(|v| v.as_array())
-                .or_else(|| body.as_array());
+                .or_else(|| body.as_array())
+                .or_else(|| body.get("models").and_then(|v| v.as_array()));
             if let Some(arr) = arr_opt {
                 for m in arr {
                     let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1357,7 +1911,7 @@ pub async fn provider_refresh_models(
     let cfg = load_provider(&app, &provider_id)?;
     if cfg.kind == "gguf" {
         let _ = crate::gguf::sync_models(&app);
-        let _ = mark_status(&app, &cfg, true, None);
+        let _ = mark_status(&app, &cfg, true, None, None, None);
         return provider_list_models(app, provider_id);
     }
     if cfg.kind == crate::commandcode::PROVIDER_KIND {
@@ -1366,7 +1920,7 @@ pub async fn provider_refresh_models(
         let res = tauri::async_runtime::spawn_blocking(move || {
             let cfg2 = load_provider(&app2, &pid)?;
             sync_commandcode_models(&app2, &cfg2)?;
-            let _ = mark_status(&app2, &cfg2, true, None);
+            let _ = mark_status(&app2, &cfg2, true, None, None, None);
             Ok::<(), String>(())
         })
         .await
@@ -1376,11 +1930,19 @@ pub async fn provider_refresh_models(
     }
     match fetch_and_store_models(&app, &cfg).await {
         Ok(_) => {
-            let _ = mark_status(&app, &cfg, true, None);
+            let _ = mark_status(&app, &cfg, true, None, None, None);
             provider_list_models(app, provider_id)
         }
         Err((raw, layman, detail)) => {
-            let _ = mark_status(&app, &cfg, false, Some(&raw));
+            let preview_url = models_endpoint_url(&cfg).ok().map(|u| display_url(&u));
+            let _ = mark_status(
+                &app,
+                &cfg,
+                false,
+                Some(&raw),
+                Some(&detail),
+                preview_url.as_deref(),
+            );
             Err(err_text(&raw, &layman, &detail))
         }
     }
@@ -1820,11 +2382,9 @@ fn build_chat_target(
             } else {
                 (":generateContent", &[])
             };
-            let base_endpoint = format!(
-                "{}/models/{}{}",
-                cfg.base_url.trim_end_matches('/'),
-                model,
-                suffix
+            let base_endpoint = join_url(
+                &cfg.base_url,
+                &format!("/models/{}{}", model, suffix),
             );
             let url = if extra.is_empty() {
                 base_endpoint
@@ -2129,7 +2689,7 @@ pub async fn provider_chat_complete(
     if !status.is_success() {
         // Read the error body as text: failure payloads are not always JSON.
         let body = resp.text().await.unwrap_or_default();
-        let (raw, layman, detail) = http_error(status.as_u16(), &body);
+        let (raw, layman, detail) = http_error(status.as_u16(), &body, "POST", &target.url);
         return Err(err_text(&raw, &layman, &detail));
     }
     let body: serde_json::Value = resp.json().await.map_err(|e| {
@@ -2488,7 +3048,7 @@ async fn run_stream(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let (raw, layman, detail) = http_error(status.as_u16(), &body);
+        let (raw, layman, detail) = http_error(status.as_u16(), &body, "POST", &target.url);
         return Err(err_text(&raw, &layman, &detail));
     }
 
@@ -3099,6 +3659,296 @@ mod tests {
             err.contains("providerId"),
             "Tauri should look up camelCase providerId, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_handshake_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_base_url_handles_trailing_slashes_and_scheme() {
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1/", "openai").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1", "openai").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        // Missing scheme: https for remote hosts, http for loopback servers.
+        assert_eq!(
+            normalize_base_url("api.openai.com/v1", "openai-compatible").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("localhost:11434", "ollama").unwrap(),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            normalize_base_url("127.0.0.1:1234/v1", "openai-compatible").unwrap(),
+            "http://127.0.0.1:1234/v1"
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_strips_pasted_endpoint_suffixes() {
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1/chat/completions", "openai").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1/models", "openai").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.anthropic.com/v1/messages", "anthropic").unwrap(),
+            "https://api.anthropic.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:11434/api/tags", "ollama").unwrap(),
+            "http://localhost:11434"
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_fills_missing_v1_for_well_known_hosts() {
+        assert_eq!(
+            normalize_base_url("https://api.openai.com", "openai").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://openrouter.ai", "openrouter").unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://generativelanguage.googleapis.com", "google").unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_preserves_query_and_drops_fragments_and_userinfo() {
+        assert_eq!(
+            normalize_base_url(
+                "https://user:pass@x.test/openai/v1/?api-version=2024#frag",
+                "openai-compatible"
+            )
+            .unwrap(),
+            "https://x.test/openai/v1?api-version=2024"
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_rejects_unsupported_schemes() {
+        let err = normalize_base_url("ftp://example.com/v1", "custom").unwrap_err();
+        assert!(err.contains("unsupported URL scheme"), "got: {err}");
+        let err = normalize_base_url("   ", "custom").unwrap_err();
+        assert!(err.contains("required"), "got: {err}");
+    }
+
+    #[test]
+    fn join_url_handles_slashes_and_dedupes_shared_version_segment() {
+        assert_eq!(
+            join_url("https://api.openai.com/v1/", "/models"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            join_url("https://api.openai.com/v1", "/v1/models"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            join_url("https://api.anthropic.com/v1", "/v1/models"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            join_url("https://x.test/openai/v1", "/v1/models"),
+            "https://x.test/openai/v1/models"
+        );
+        assert_eq!(
+            join_url("https://x.test/v1", "//models"),
+            "https://x.test/v1/models"
+        );
+        assert_eq!(
+            join_url("http://localhost:11434", "/api/chat"),
+            "http://localhost:11434/api/chat"
+        );
+    }
+
+    #[test]
+    fn join_url_merges_query_parameters_from_base_and_path() {
+        let joined = join_url(
+            "https://x.test/openai/v1?api-version=2024-06-01",
+            "/models?limit=100",
+        );
+        assert!(joined.contains("/openai/v1/models?"), "got: {joined}");
+        assert!(joined.contains("api-version=2024-06-01"), "got: {joined}");
+        assert!(joined.contains("limit=100"), "got: {joined}");
+    }
+
+    #[test]
+    fn normalize_models_path_rules() {
+        assert_eq!(normalize_models_path("openai", "models"), "/models");
+        assert_eq!(normalize_models_path("openai", "//models"), "/models");
+        assert_eq!(normalize_models_path("openai", ""), "/models");
+        assert_eq!(normalize_models_path("ollama", ""), "/api/tags");
+        assert_eq!(normalize_models_path("anthropic", "/models"), "/v1/models");
+        assert_eq!(
+            normalize_models_path("anthropic", "/v1/models"),
+            "/v1/models"
+        );
+    }
+
+    #[test]
+    fn handshake_auth_headers_match_provider_families() {
+        let anth = handshake_auth_headers("anthropic", Some("k1"), "https://api.anthropic.com").unwrap();
+        assert!(anth.iter().any(|(n, v)| *n == "x-api-key" && v == "k1"));
+        assert!(anth.iter().any(|(n, _)| *n == "anthropic-version"));
+
+        let google = handshake_auth_headers("google", Some("k2"), "https://generativelanguage.googleapis.com/v1beta").unwrap();
+        assert!(google.iter().any(|(n, v)| *n == "x-goog-api-key" && v == "k2"));
+        assert!(!google.iter().any(|(n, _)| n.eq_ignore_ascii_case("authorization")));
+
+        let azure = handshake_auth_headers("azure-openai", Some("k3"), "https://r.openai.azure.com/openai/v1").unwrap();
+        assert!(azure.iter().any(|(n, v)| *n == "api-key" && v == "k3"));
+
+        let openai = handshake_auth_headers("openai", Some("sk-test"), "https://api.openai.com/v1").unwrap();
+        assert!(openai
+            .iter()
+            .any(|(n, v)| *n == "Authorization" && v == "Bearer sk-test"));
+
+        // Loopback OpenAI-compatible servers work without a key.
+        assert!(handshake_auth_headers("openai-compatible", None, "http://localhost:1234/v1")
+            .unwrap()
+            .is_empty());
+        // Remote servers without a key fail with NO_KEY.
+        let err = handshake_auth_headers("openai", None, "https://api.openai.com/v1").unwrap_err();
+        assert_eq!(err.0, "NO_KEY");
+        // Ollama never needs a key.
+        assert!(handshake_auth_headers("ollama", None, "http://localhost:11434")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn handshake_parses_each_provider_family() {
+        let url = "https://api.openai.com/v1/models";
+        let (models, _) = parse_handshake_body(
+            "openai",
+            "GET",
+            url,
+            200,
+            r#"{"object":"list","data":[{"id":"gpt-4o","name":"GPT-4o","context_length":128000}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-4o");
+        assert_eq!(models[0].context_length, Some(128000));
+
+        let (models, _) = parse_handshake_body(
+            "anthropic",
+            "GET",
+            "https://api.anthropic.com/v1/models",
+            200,
+            r#"{"data":[{"id":"claude-sonnet-4","display_name":"Claude Sonnet 4"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "claude-sonnet-4");
+
+        let (models, _) = parse_handshake_body(
+            "google",
+            "GET",
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+            200,
+            r#"{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","supportedGenerationMethods":["generateContent"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "gemini-2.5-pro");
+
+        let (models, _) = parse_handshake_body(
+            "ollama",
+            "GET",
+            "http://localhost:11434/api/tags",
+            200,
+            r#"{"models":[{"name":"llama3:8b","model":"llama3:8b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "llama3:8b");
+    }
+
+    #[test]
+    fn handshake_rejects_unexpected_json_shape_instead_of_reporting_zero_models() {
+        let url = "https://api.openai.com/v1/models";
+        let (raw, _layman, detail) =
+            parse_handshake_body("openai", "GET", url, 200, r#"{"object":"list"}"#).unwrap_err();
+        assert_eq!(raw, "BAD_RESPONSE");
+        assert!(detail.contains("https://api.openai.com/v1/models"), "got: {detail}");
+        assert!(detail.contains("data"), "got: {detail}");
+        assert!(detail.contains("object"), "got: {detail}");
+    }
+
+    #[test]
+    fn handshake_rejects_non_json_body_with_excerpt() {
+        let url = "https://api.openai.com/v1/models";
+        let html = "<!doctype html><html><body>Cloudflare challenge</body></html>";
+        let (raw, _layman, detail) =
+            parse_handshake_body("openai", "GET", url, 200, html).unwrap_err();
+        assert_eq!(raw, "BAD_JSON");
+        assert!(detail.contains("https://api.openai.com/v1/models"), "got: {detail}");
+        assert!(detail.contains("not valid JSON"), "got: {detail}");
+        assert!(detail.contains("Cloudflare challenge"), "got: {detail}");
+    }
+
+    #[test]
+    fn handshake_rejects_provider_error_object_and_empty_body() {
+        let url = "https://api.openai.com/v1/models";
+        let (raw, _layman, detail) = parse_handshake_body(
+            "openai",
+            "GET",
+            url,
+            200,
+            r#"{"error":{"message":"model endpoint disabled"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(raw, "PROVIDER_ERROR");
+        assert!(detail.contains("model endpoint disabled"), "got: {detail}");
+
+        let (raw, _layman, detail) =
+            parse_handshake_body("openai", "GET", url, 200, "   ").unwrap_err();
+        assert_eq!(raw, "BAD_RESPONSE");
+        assert!(detail.contains("empty body"), "got: {detail}");
+    }
+
+    #[test]
+    fn http_error_includes_status_body_excerpt_and_normalized_url() {
+        let url = "https://x.test/v1/models?api_key=SUPERSECRET";
+        let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+        let (raw, layman, detail) = http_error(401, body, "GET", url);
+        assert_eq!(raw, "401");
+        assert_eq!(layman, "API Key Incorrect");
+        assert!(detail.contains("HTTP 401"), "got: {detail}");
+        assert!(detail.contains("https://x.test/v1/models"), "got: {detail}");
+        assert!(detail.contains("Incorrect API key provided"), "got: {detail}");
+        assert!(!detail.contains("SUPERSECRET"), "secret leaked: {detail}");
+
+        let (raw, layman, detail) =
+            http_error(502, "<html>upstream down</html>", "GET", "https://x.test/v1/models");
+        assert_eq!(raw, "502");
+        assert_eq!(layman, "Server Down");
+        assert!(detail.contains("upstream down"), "got: {detail}");
+        assert!(detail.contains("https://x.test/v1/models"), "got: {detail}");
+    }
+
+    #[test]
+    fn display_url_redacts_credentials_and_sensitive_query_values() {
+        let shown = display_url("https://user:pass@x.test/v1?api_key=SECRET&token=abc&ok=1#frag");
+        assert!(!shown.contains("user"), "got: {shown}");
+        assert!(!shown.contains("pass"), "got: {shown}");
+        assert!(!shown.contains("SECRET"), "got: {shown}");
+        assert!(!shown.contains("abc"), "got: {shown}");
+        assert!(!shown.contains("frag"), "got: {shown}");
+        assert!(shown.contains("x.test/v1"), "got: {shown}");
+        assert!(shown.contains("ok=1"), "got: {shown}");
     }
 }
 

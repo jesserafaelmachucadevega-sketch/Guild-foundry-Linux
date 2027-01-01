@@ -33,6 +33,7 @@ mod memory;
 mod mobile;
 mod os_info;
 mod playbooks;
+mod plugins;
 mod providers;
 mod rag;
 mod research;
@@ -148,6 +149,13 @@ fn main() {
                         e
                     ))));
                 }
+            }
+            // Unified MCP config (plain JSON, 0600) + plugin registry bootstrap.
+            if let Err(e) = mcp::sync_config_on_startup(app.handle()) {
+                eprintln!("MCP config sync failed: {}", e);
+            }
+            if let Err(e) = plugins::bootstrap(app.handle()) {
+                eprintln!("plugin bootstrap failed: {}", e);
             }
             // Phase 5: initialize the managed agent/builder SQLite connection
             // once at startup so commands don't reopen/migrate per invocation.
@@ -317,7 +325,12 @@ fn main() {
             mcp::mcp_tool_set_enabled,
             mcp::mcp_oauth_start,
             mcp::mcp_oauth_callback,
+            mcp::mcp_oauth_wait,
+            mcp::mcp_oauth_cancel,
             mcp::mcp_oauth_revoke,
+            mcp::mcp_config_info,
+            mcp::mcp_composio_setup,
+            mcp::open_external_url,
             mcp::perm_get,
             mcp::perm_set,
             mcp::perm_list,
@@ -431,6 +444,17 @@ fn main() {
             skills::skills_list,
             skills::skills_save,
             skills::skills_delete,
+            // Plugins, SKILL.md skills & marketplaces
+            plugins::plugin_registry_list,
+            plugins::plugin_install,
+            plugins::plugin_update,
+            plugins::plugin_enable,
+            plugins::plugin_disable,
+            plugins::plugin_uninstall,
+            plugins::plugin_marketplace_list,
+            plugins::plugin_marketplace_add,
+            plugins::plugin_marketplace_remove,
+            plugins::plugin_marketplace_browse,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Guild Foundry AI")
