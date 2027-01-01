@@ -490,6 +490,7 @@ fn build_prompt(model: &LlamaModel, messages: &[(String, String)]) -> String {
 }
 
 /// Emit a chat-chunk event in the exact shape the shared chat pipeline uses.
+#[allow(clippy::too_many_arguments)]
 fn emit(app: &tauri::AppHandle, stream_id: &str, delta: Option<&str>, done: bool, error: Option<&str>, pt: u64, ct: u64, latency_ms: u64) {
     use tauri::Emitter;
     let payload = json!({
@@ -604,7 +605,7 @@ pub fn embed_text(app: &tauri::AppHandle, model_path: &str, text: &str) -> Resul
             .to_vec(),
     };
     let norm = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if !(norm > f32::EPSILON) {
+    if norm.is_nan() || norm <= f32::EPSILON {
         return Err("model returned a zero embedding".to_string());
     }
     Ok(raw.into_iter().map(|x| x / norm).collect())

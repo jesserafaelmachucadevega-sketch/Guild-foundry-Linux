@@ -148,6 +148,7 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<MemoryEntry> {
 /// pins the entry to a concrete conversation/agent/project when the scope
 /// is conversation/agent/project; it is part of the lookup, not the key.
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn memory_put(
     app: tauri::AppHandle,
     scope: String,
@@ -667,7 +668,8 @@ fn memory_consolidate_blocking(app: tauri::AppHandle) -> Result<ConsolidationRep
              FROM memories ORDER BY created_at ASC LIMIT 2000",
         )
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(i64, String, String, String, String, String, String, String)> = stmt
+    type MemoryRow = (i64, String, String, String, String, String, String, String);
+    let rows: Vec<MemoryRow> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(0)?,

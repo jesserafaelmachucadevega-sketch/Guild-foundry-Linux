@@ -4,6 +4,7 @@
 // confirmation driven by backend safety classification
 // (SAFE / MODERATE / HIGH_RISK / CRITICAL).
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke, DesktopCapabilityRequired } from '../../lib/api';
 import { audit } from '../../lib/audit';
 
@@ -111,27 +112,23 @@ export function Terminal({
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
-    void (async () => {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        const u = await listen<{ id: string; stream: string; line: string }>(
-          'terminal://output',
-          (e) => {
-            push(
-              e.payload.stream === 'stderr' ? 'err' : e.payload.stream === 'exit' ? 'info' : 'out',
-              e.payload.stream === 'exit'
-                ? `[${e.payload.id.slice(0, 8)}] ${e.payload.line}`
-                : `[${e.payload.id.slice(0, 8)}|${e.payload.stream}] ${e.payload.line}`,
-            );
-            void refreshProcs();
-          },
+    void listen<{ id: string; stream: string; line: string }>(
+      'terminal://output',
+      (e) => {
+        push(
+          e.payload.stream === 'stderr' ? 'err' : e.payload.stream === 'exit' ? 'info' : 'out',
+          e.payload.stream === 'exit'
+            ? `[${e.payload.id.slice(0, 8)}] ${e.payload.line}`
+            : `[${e.payload.id.slice(0, 8)}|${e.payload.stream}] ${e.payload.line}`,
         );
+        void refreshProcs();
+      },
+    )
+      .then((u) => {
         if (cancelled) u();
         else unlisten = u;
-      } catch {
-        /* not in desktop runtime */
-      }
-    })();
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();

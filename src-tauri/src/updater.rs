@@ -60,7 +60,6 @@ pub struct DownloadResult {
 #[derive(Deserialize, Debug, Clone)]
 struct GithubRelease {
     tag_name: String,
-    name: Option<String>,
     body: Option<String>,
     html_url: Option<String>,
     assets: Option<Vec<GithubAsset>>,
@@ -70,7 +69,6 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
-    size: Option<u64>,
 }
 
 /// Internal settings read (same store Phase 1's settings.rs uses).

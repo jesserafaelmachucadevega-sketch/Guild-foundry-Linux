@@ -21,6 +21,7 @@
   },
   "license": "Apache-2.0",
   "name": "guild-foundry-ai",
+  "type": "module",
   "scripts": {
     "build": "npm run build:frontend",
     "build:frontend": "vite build",

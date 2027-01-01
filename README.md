@@ -1,19 +1,29 @@
 # Guild Foundry AI
 
-AI-native developer workstation and collaboration environment for the Linux
-desktop. Built with **Tauri 2** (Rust backend) + **React + TypeScript + Vite**
-(frontend) + **SQLite**.
+AI-native personal assistant, multi-model collaboration studio, and developer workstation for the Linux desktop. Built with **Tauri 2** (Rust backend) + **React + TypeScript + Vite** (frontend) + **SQLite** + in-process **llama.cpp / whisper.cpp / Kokoro ONNX**.
 
-Two workspaces in one app:
+## Download & Install (Out of the Box — No Building Required)
 
-- **App Builder Studio** — multi-agent software development (Supervisor,
-  Architect, Frontend, Backend, QA, Security agents) with a deterministic
-  build state machine and human approval gates.
-- **Conference Room** — multi-model collaboration and debate hub (1–4
-  concurrent models, debate engine, voting, synthesis, model-isolated memory).
+Grab the latest pre-built Linux installer from the **Releases** page on GitHub:
+
+- **Debian / Ubuntu / Zorin OS (`.deb` — recommended):**
+  Download `guild-foundry-ai_*.deb` and double-click it (or run `sudo apt install ./guild-foundry-ai_*.deb`).
+- **Any Linux Distro (`.AppImage`):**
+  Download `guild-foundry-ai_*.AppImage`, run `chmod +x guild-foundry-ai_*.AppImage`, and double-click to launch.
+
+*(Optional runtime extras for desktop tools: `sudo apt install -y bubblewrap libreoffice ffmpeg wl-clipboard grim` on Wayland, or `xclip gnome-screenshot` on X11.)*
+
+## Highlights
+
+- **Personal Agent:** Streaming chat, multi-conversation sidebar, Vision image input, native tool calling, collapsible reasoning traces, Live Artifacts Preview (HTML/SVG/Mermaid/Localhost), reusable `/slash` Skills, Privacy/Failover Autopilot, Quick Ask (`Ctrl+Shift+Space`), and Full-Duplex Live Voice (VAD + sentence-streamed Kokoro TTS + barge-in).
+- **Strict Local-Only Computer Control + Agent's Own Computer:** Dedicated LibreOffice (`system.libreoffice`), local app launcher (`system.run_program`), package manager (`system.package`), disk cleanup, screen capture, clipboard, and Twilio phone/SMS tools — all strictly local-only and express-permission-gated — plus an isolated `bubblewrap` sandbox computer (`computer.*` & `code.run_python`) for the agent's own workspace.
+- **Conference Room & Blind Arena:** 1–4 concurrent models debating, voting, and synthesizing answers, with Blind Arena Mode, a SQLite Personal Leaderboard, and one-click **Ship in App Builder →** handoff.
+- **App Builder Studio & Projects IDE:** Multi-agent DAG orchestrator, Monaco editor, sandboxed terminal, Git + worktrees, checkpoints, and templates.
+- **Offline Memory & Local Document Vault (RAG):** Model-isolated semantic memory plus an offline folder-indexing Document Vault with file/chunk citations (`rag.search_docs`).
+- **MCP 2025-11-25 Gateway & Official Registry:** Streamable HTTP, legacy SSE, stdio, OAuth 2.1 + PKCE + DCR, built-in Official MCP Registry search, and 1-click presets (Playwright, GitHub, Context7, DBHub, Sequential Thinking, Memory, Brave, Tavily, Firecrawl).
 
 Full specification: `docs/Guild_Foundry_AI_Zorin_OS_Master_Prompt.pdf`
-Build progress: `CHECKLIST.md` (12 phases, checked off as they land).
+Build progress: `CHECKLIST.md`
 
 ## Architecture rule
 

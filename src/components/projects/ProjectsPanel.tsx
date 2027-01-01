@@ -4,6 +4,8 @@
 // sandboxed project root.
 import React, { useEffect, useState } from 'react';
 import { invoke, DesktopCapabilityRequired } from '../../lib/api';
+import { pickFolder } from '../../lib/dialog';
+import { useUiMode } from '../../lib/uiMode';
 import { ProjectExplorer } from './ProjectExplorer';
 import { CodeEditor, type AgentHighlight } from './CodeEditor';
 import { Terminal } from './Terminal';
@@ -20,6 +22,7 @@ export function ProjectsPanel({
   onToast: (t: string) => void;
   onNavigate: (s: NavSection) => void;
 }): React.ReactElement {
+  const [uiMode] = useUiMode();
   const [projectRoot, setProjectRoot] = useState<string>('');
   const [rootInput, setRootInput] = useState<string>('');
   const [rootError, setRootError] = useState<string>('');
@@ -27,7 +30,36 @@ export function ProjectsPanel({
   const [openRequest, setOpenRequest] = useState<{ rel: string; nonce: number } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [agentHighlight, setAgentHighlight] = useState<AgentHighlight | null>(null);
-  const [showCodingAgent, setShowCodingAgent] = useState(true);
+  const [showTerminal, setShowTerminal] = useState(uiMode === 'pro');
+  const [rightPane, setRightPane] = useState<'none' | 'agent' | 'git' | 'checkpoints'>(
+    uiMode === 'pro' ? 'agent' : 'none',
+  );
+
+  useEffect(() => {
+    if (uiMode === 'pro') {
+      setShowTerminal(true);
+      setRightPane((cur) => (cur === 'none' ? 'agent' : cur));
+    }
+  }, [uiMode]);
+
+  const browseProjectFolder = async () => {
+    const dir = await pickFolder('Open project folder');
+    if (!dir) return;
+    setRootInput(dir);
+    try {
+      const r = await invoke<string>('ws_project_root', { root: dir });
+      setProjectRoot(r);
+      setRootInput(r);
+      setRootError('');
+      setOpenRequest(null);
+      setSelected(null);
+      onToast('Project folder opened');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRootError(msg);
+      onToast(msg);
+    }
+  };
 
   const loadDefaultRoot = async () => {
     setLoadingRoot(true);
@@ -93,7 +125,7 @@ export function ProjectsPanel({
             <>
               {rootError && <div className="gf-offline-note">{rootError}</div>}
               <div className="gf-row" style={{ gap: 8 }}>
-                <span className="gf-label">Project root</span>
+                <span className="gf-label">Project folder</span>
                 <input
                   className="gf-input gf-grow"
                   value={rootInput}
@@ -103,8 +135,11 @@ export function ProjectsPanel({
                     if (e.key === 'Enter') void applyRoot();
                   }}
                 />
+                <button className="gf-btn primary" onClick={() => void browseProjectFolder()}>
+                  Browse…
+                </button>
                 <button className="gf-btn" onClick={() => void applyRoot()}>
-                  Set
+                  Open
                 </button>
                 <button className="gf-btn" onClick={() => void loadDefaultRoot()}>
                   Retry
@@ -123,30 +158,57 @@ export function ProjectsPanel({
         className="gf-row"
         style={{
           padding: '6px 12px',
+          gap: 6,
+          flexWrap: 'wrap',
           borderBottom: '1px solid var(--gf-border)',
           background: 'var(--gf-panel)',
         }}
       >
-        <span className="gf-label">Project root</span>
+        <span className="gf-label" style={{ margin: 0 }}>Project</span>
         <input
           className="gf-input gf-grow"
-          style={{ fontFamily: 'var(--gf-mono)', fontSize: 12 }}
+          style={{ fontFamily: 'var(--gf-mono)', fontSize: 12, minWidth: 180 }}
           value={rootInput}
           onChange={(e) => setRootInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void applyRoot();
           }}
-          title="Absolute path on this machine. Everything (files, terminal, git) is sandboxed inside it."
+          title="Project folder path — files, terminal, and Git stay inside this folder"
         />
-        <button className="gf-btn" onClick={() => void applyRoot()}>
-          Set
+        <button className="gf-btn gf-btn-sm" onClick={() => void browseProjectFolder()}>
+          Browse…
+        </button>
+        <button className="gf-btn gf-btn-sm" onClick={() => void applyRoot()}>
+          Open
+        </button>
+        <span style={{ width: 8 }} />
+        <button
+          className={`gf-btn gf-btn-sm${showTerminal ? ' primary' : ''}`}
+          onClick={() => setShowTerminal((s) => !s)}
+          title="Toggle sandboxed terminal at bottom"
+        >
+          Terminal
         </button>
         <button
-          className="gf-btn"
-          onClick={() => setShowCodingAgent((s) => !s)}
-          title="Coding agent — the same assistant, same tools, focused on this project"
+          className={`gf-btn gf-btn-sm${rightPane === 'agent' ? ' primary' : ''}`}
+          onClick={() => setRightPane((p) => (p === 'agent' ? 'none' : 'agent'))}
+          title="Toggle AI coding assistant"
         >
-          {showCodingAgent ? 'Hide agent' : 'Coding agent'}
+          AI Assistant
+        </button>
+        <button
+          className={`gf-btn gf-btn-sm${rightPane === 'git' ? ' primary' : ''}`}
+          onClick={() => setRightPane((p) => (p === 'git' ? 'none' : 'git'))}
+          title="Toggle Git source control"
+        >
+          Git
+        </button>
+        <button
+          className={`gf-btn gf-btn-sm${rightPane === 'checkpoints' ? ' primary' : ''}`}
+          onClick={() => setRightPane((p) => (p === 'checkpoints' ? 'none' : 'checkpoints'))}
+          title="Toggle undoable file checkpoints"
+        >
+          Checkpoints
         </button>
       </div>
       <div className="gf-projects" style={{ flex: 1, minHeight: 0 }}>
@@ -156,7 +218,7 @@ export function ProjectsPanel({
           onOpenFile={openFile}
           onToast={onToast}
         />
-        <div className="gf-projects-col" style={{ flex: 1 }}>
+        <div className="gf-projects-col" style={{ flex: 1, minWidth: 0 }}>
           <div style={{ flex: 2, display: 'flex', minHeight: 0 }}>
             <CodeEditor
               projectRoot={projectRoot}
@@ -165,30 +227,34 @@ export function ProjectsPanel({
               onToast={onToast}
             />
           </div>
-          <div
-            style={{
-              flex: 1,
-              display: 'flex',
-              minHeight: 180,
-              borderTop: '1px solid var(--gf-border)',
-            }}
-          >
-            <Terminal projectRoot={projectRoot} onToast={onToast} />
-          </div>
+          {showTerminal && (
+            <div
+              style={{
+                flex: 1,
+                display: 'flex',
+                minHeight: 180,
+                borderTop: '1px solid var(--gf-border)',
+              }}
+            >
+              <Terminal projectRoot={projectRoot} onToast={onToast} />
+            </div>
+          )}
         </div>
-        {showCodingAgent && (
-          <div className="gf-projects-col" style={{ width: 400, minWidth: 320 }}>
+        {rightPane === 'agent' && (
+          <div className="gf-projects-col" style={{ width: 420, minWidth: 320 }}>
             <AgentHarness variant="projects" onToast={onToast} onNavigate={onNavigate} />
           </div>
         )}
-        <div className="gf-projects-col" style={{ width: 380, minWidth: 300 }}>
-          <div style={{ flex: 1, display: 'flex', minHeight: 0, borderBottom: '1px solid var(--gf-border)' }}>
+        {rightPane === 'git' && (
+          <div className="gf-projects-col" style={{ width: 380, minWidth: 300 }}>
             <GitPanel projectRoot={projectRoot} onToast={onToast} />
           </div>
-          <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
+        )}
+        {rightPane === 'checkpoints' && (
+          <div className="gf-projects-col" style={{ width: 360, minWidth: 280 }}>
             <CheckpointPanel projectRoot={projectRoot} onToast={onToast} />
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

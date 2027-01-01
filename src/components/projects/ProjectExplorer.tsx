@@ -178,6 +178,7 @@ export function ProjectExplorer({
   const [root, setRoot] = useState<FsEntry[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'tools'>('files');
 
   useEffect(() => {
     setSelectedDir(null);
@@ -240,55 +241,76 @@ export function ProjectExplorer({
           <button className="gf-btn" style={{ padding: '0 6px' }} onClick={() => setRefreshKey((k) => k + 1)} title="Refresh">⟳</button>
         </span>
       </div>
-      <div className="gf-explorer-tree">
-        {root.map((e) => (
-          <TreeNode
-            key={e.rel}
-            entry={e}
-            projectRoot={projectRoot}
-            depth={0}
-            selected={activeSelected}
-            refreshKey={refreshKey}
-            onSelect={(rel, isDir) => {
-              if (isDir) {
-                setSelectedDir(rel);
-              } else {
-                setSelectedDir(null);
-                onOpenFile(rel);
-              }
-            }}
-            onRefresh={() => setRefreshKey((k) => k + 1)}
-            onToast={onToast}
-          />
-        ))}
-        {root.length === 0 && (
-          <p className="gf-muted" style={{ padding: '8px 12px', fontSize: 12 }}>
-            Empty project. Create a file to begin.
-          </p>
-        )}
+      <div className="gf-row" style={{ padding: '4px 8px', gap: 4, borderBottom: '1px solid var(--gf-border)' }}>
+        <button
+          className={`gf-btn gf-btn-sm${sidebarTab === 'files' ? ' primary' : ''}`}
+          style={{ flex: 1 }}
+          onClick={() => setSidebarTab('files')}
+        >
+          Files
+        </button>
+        <button
+          className={`gf-btn gf-btn-sm${sidebarTab === 'tools' ? ' primary' : ''}`}
+          style={{ flex: 1 }}
+          onClick={() => setSidebarTab('tools')}
+        >
+          Search &amp; Index
+        </button>
       </div>
-      <div style={{ padding: 8, borderTop: '1px solid var(--gf-border)' }}>
-        <span className="gf-label">Search</span>
-        <input
-          className="gf-input"
-          placeholder="Search files…"
-          onKeyDown={async (e) => {
-            if (e.key !== 'Enter') return;
-            const q = (e.target as HTMLInputElement).value;
-            try {
-              const hits = await invoke<string[]>('ws_search', {
-                project_root: projectRoot,
-                query: q,
-              });
-              onToast(hits.length ? `${hits.length} match(es): ${hits.slice(0, 5).join(', ')}` : 'No matches');
-            } catch (err) {
-              onToast(desktopError(err));
-            }
-          }}
-        />
-      </div>
-      <FileOpsPanel projectRoot={projectRoot} selected={activeSelected} onToast={onToast} onRefresh={() => setRefreshKey((k) => k + 1)} />
-      <IndexPanel projectRoot={projectRoot} onToast={onToast} />
+      {sidebarTab === 'files' ? (
+        <div className="gf-explorer-tree">
+          {root.map((e) => (
+            <TreeNode
+              key={e.rel}
+              entry={e}
+              projectRoot={projectRoot}
+              depth={0}
+              selected={activeSelected}
+              refreshKey={refreshKey}
+              onSelect={(rel, isDir) => {
+                if (isDir) {
+                  setSelectedDir(rel);
+                } else {
+                  setSelectedDir(null);
+                  onOpenFile(rel);
+                }
+              }}
+              onRefresh={() => setRefreshKey((k) => k + 1)}
+              onToast={onToast}
+            />
+          ))}
+          {root.length === 0 && (
+            <p className="gf-muted" style={{ padding: '8px 12px', fontSize: 12 }}>
+              Empty project. Click + to create a file.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div style={{ flex: 1, overflowY: 'auto' }}>
+          <div style={{ padding: 8, borderBottom: '1px solid var(--gf-border)' }}>
+            <span className="gf-label">Quick file search</span>
+            <input
+              className="gf-input"
+              placeholder="Search files and press Enter…"
+              onKeyDown={async (e) => {
+                if (e.key !== 'Enter') return;
+                const q = (e.target as HTMLInputElement).value;
+                try {
+                  const hits = await invoke<string[]>('ws_search', {
+                    project_root: projectRoot,
+                    query: q,
+                  });
+                  onToast(hits.length ? `${hits.length} match(es): ${hits.slice(0, 5).join(', ')}` : 'No matches');
+                } catch (err) {
+                  onToast(desktopError(err));
+                }
+              }}
+            />
+          </div>
+          <FileOpsPanel projectRoot={projectRoot} selected={activeSelected} onToast={onToast} onRefresh={() => setRefreshKey((k) => k + 1)} />
+          <IndexPanel projectRoot={projectRoot} onToast={onToast} />
+        </div>
+      )}
     </div>
   );
 }

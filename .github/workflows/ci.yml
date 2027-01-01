@@ -61,6 +61,13 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # tauri::generate_context! validates that frontendDist (../dist) exists
+      # at compile time; the Rust job doesn't run the frontend build first.
+      - name: Create frontendDist placeholder
+        run: |
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+
       - name: cargo check
         working-directory: src-tauri
         run: cargo check --all-targets

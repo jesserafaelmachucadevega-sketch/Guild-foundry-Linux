@@ -3,6 +3,7 @@
 // search, one-click resumable downloads with progress + cancel, and size checks.
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke, isDesktop } from '../../lib/api';
 import './models.css';
 
@@ -136,28 +137,24 @@ export function ModelDownload({ onToast }: { onToast: (t: string) => void }): Re
       .catch(() => undefined);
     let cancelled = false;
     let unlisten: (() => void) | null = null;
-    void (async () => {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        const u = await listen<DownloadProgress>('model://download-progress', (e) => {
-          const p = e.payload;
-          setProgress((prev) => ({ ...prev, [p.job_id]: p }));
-          setJobs((prev) => ({ ...prev, [p.file]: p.job_id }));
-          if (p.state === 'done') {
-            onToast(`Downloaded ${p.file} — open Local Models to load it`);
-            void invoke('gguf_scan').catch(() => undefined);
-          } else if (p.state === 'failed') {
-            onToast(`Download failed: ${p.file}${p.error ? ` — ${p.error}` : ''}`);
-          } else if (p.state === 'cancelled') {
-            onToast(`Download cancelled: ${p.file}`);
-          }
-        });
+    void listen<DownloadProgress>('model://download-progress', (e) => {
+      const p = e.payload;
+      setProgress((prev) => ({ ...prev, [p.job_id]: p }));
+      setJobs((prev) => ({ ...prev, [p.file]: p.job_id }));
+      if (p.state === 'done') {
+        onToast(`Downloaded ${p.file} — open Local Models to load it`);
+        void invoke('gguf_scan').catch(() => undefined);
+      } else if (p.state === 'failed') {
+        onToast(`Download failed: ${p.file}${p.error ? ` — ${p.error}` : ''}`);
+      } else if (p.state === 'cancelled') {
+        onToast(`Download cancelled: ${p.file}`);
+      }
+    })
+      .then((u) => {
         if (cancelled) u();
         else unlisten = u;
-      } catch {
-        /* browser preview */
-      }
-    })();
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();

@@ -7,7 +7,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { streamChat, type ChatMsg } from '../../lib/chat';
-import { DesktopCapabilityRequired } from '../../lib/api';
+import { DesktopCapabilityRequired, invoke, isDesktop } from '../../lib/api';
 import type { ChatMessage } from '../../lib/types';
 import { ChatBubble } from '../ChatBubble';
 import {
@@ -133,20 +133,49 @@ function MessageView({
   return <ChatBubble message={message} onToast={onToast} assistantVariant={assistantVariant} />;
 }
 
-export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): React.ReactElement {
+interface ArenaLeaderRow {
+  provider_id: string;
+  model_id: string;
+  wins: number;
+  matches: number;
+  win_rate: number;
+  blind_wins: number;
+}
+
+export function ConferenceRoom({
+  onToast,
+  onShipToBuilder,
+}: {
+  onToast: (t: string) => void;
+  onShipToBuilder?: (goalSpec: string) => void;
+}): React.ReactElement {
   const [participants, setParticipants] = useState<ParticipantConfig[]>([
     blankParticipant(0),
     blankParticipant(1),
   ]);
   const [panes, setPanes] = useState<PaneState[]>([blankPane(), blankPane()]);
   const [ctxProviders, setCtxProviders] = useState<ProviderSummary[]>([]);
+  const [blindMode, setBlindMode] = useState(false);
+  const [leaderboard, setLeaderboard] = useState<ArenaLeaderRow[]>([]);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
+
+  const refreshLeaderboard = useCallback(async () => {
+    if (!isDesktop()) return;
+    try {
+      const rows = await invoke<ArenaLeaderRow[]>('arena_leaderboard');
+      setLeaderboard(rows ?? []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   // Providers for the bubble colors (local models get green bubbles).
   useEffect(() => {
     void getProviders()
       .then((p) => setCtxProviders(p ?? []))
       .catch(() => undefined);
-  }, []);
+    void refreshLeaderboard();
+  }, [refreshLeaderboard]);
 
   const variantFor = useCallback(
     (msg: ChatMessage): 'cloud' | 'local' => {
@@ -581,7 +610,8 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
     setWinnerOpen(false);
     setWinner(modelNumber);
     const parts = participantsRef.current;
-    const name = parts[modelNumber - 1]?.modelName || `Model ${modelNumber}`;
+    const winPart = parts[modelNumber - 1];
+    const name = winPart?.modelName || winPart?.modelId || `Model ${modelNumber}`;
     const card: ChatMessage = {
       id: `w-${Date.now()}`,
       role: 'winner',
@@ -593,6 +623,41 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
     setPhase('discussion');
     setRoundIndex(-1);
     onToast(`Winner declared: Model ${modelNumber} — ${name}`);
+    if (isDesktop() && winPart?.modelId) {
+      void invoke('arena_record_match', {
+        topic: topic.trim() || 'Conference debate',
+        winner_provider: winPart.providerId || 'unknown',
+        winner_model: winPart.modelId,
+        participants: parts
+          .filter((p) => p.modelId)
+          .map((p) => ({ provider_id: p.providerId || 'unknown', model_id: p.modelId })),
+        blind_mode: blindMode,
+      })
+        .then(() => refreshLeaderboard())
+        .catch(() => undefined);
+    }
+  }
+
+  function shipToBuilder(): void {
+    if (!onShipToBuilder) return;
+    const parts = participantsRef.current;
+    const winIdx = winner ? winner - 1 : 0;
+    const winPane = panes[winIdx];
+    const winAnswers = (winPane?.messages ?? [])
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content)
+      .slice(-2)
+      .join('\n\n---\n\n');
+    const summary = [
+      `Goal (from Conference Room debate): ${topic.trim() || 'Build the winning proposal'}`,
+      winner
+        ? `Winning Model: ${parts[winIdx]?.modelName || parts[winIdx]?.modelId || `Model ${winner}`}`
+        : '',
+      winAnswers ? `\nWinning Architecture & Plan:\n${winAnswers.slice(0, 6000)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    onShipToBuilder(summary);
   }
 
   function skipWinner(): void {
@@ -641,8 +706,8 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
     }
   }
 
-  async function sendBroadcast(): Promise<void> {
-    const text = broadcast.trim();
+  async function sendBroadcast(overrideText?: string): Promise<void> {
+    const text = (overrideText ?? broadcast).trim();
     if (!text) return;
     if (phase === 'running' || phase === 'paused') {
       onToast('Debate in progress — stop it to broadcast freely');
@@ -652,9 +717,13 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
       onToast('A model is still replying — wait or stop first');
       return;
     }
-    ctrl.current.stopped = false;
-    setBroadcast('');
     const parts = participantsRef.current;
+    if (!parts.some((p) => p.providerId && p.modelId)) {
+      onToast('Pick or click "Auto-fill models" first');
+      return;
+    }
+    ctrl.current.stopped = false;
+    if (overrideText === undefined) setBroadcast('');
     for (let s = 0; s < parts.length; s++) {
       const p = parts[s];
       if (!p.providerId || !p.modelId) continue;
@@ -748,6 +817,7 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
         roundIndex={roundIndex}
         topic={topic}
         onTopicChange={setTopic}
+        onQuickAskAll={() => void sendBroadcast(topic)}
         onStart={() => void runDebate()}
         onPauseToggle={onPauseToggle}
         onStop={onStop}
@@ -758,6 +828,78 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
         onBroadcastChange={setBroadcast}
         onBroadcastSend={() => void sendBroadcast()}
       />
+      <div className="gf-row" style={{ padding: '4px 12px', gap: 10, flexWrap: 'wrap', borderBottom: '1px solid var(--gf-border)' }}>
+        <label className="gf-row" style={{ gap: 5, fontSize: 12, cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={blindMode}
+            onChange={(e) => setBlindMode(e.target.checked)}
+            disabled={debateLocked}
+          />
+          Blind Arena Mode (hide model names until winner is chosen)
+        </label>
+        <button
+          className={`gf-btn gf-btn-sm${showLeaderboard ? ' primary' : ''}`}
+          onClick={() => {
+            setShowLeaderboard((s) => !s);
+            void refreshLeaderboard();
+          }}
+        >
+          Leaderboard ({leaderboard.length})
+        </button>
+        {onShipToBuilder && (winner !== null || panes.some((p) => p.messages.length > 0)) && (
+          <button
+            className="gf-btn primary gf-btn-sm"
+            onClick={shipToBuilder}
+            title="Send the debate topic and winning blueprint directly into App Builder Studio"
+          >
+            Ship in App Builder →
+          </button>
+        )}
+      </div>
+      {showLeaderboard && (
+        <div className="gf-pane" style={{ padding: '8px 12px', borderBottom: '1px solid var(--gf-border)', fontSize: 12 }}>
+          <div className="gf-row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+            <strong>Personal Model Arena Leaderboard</strong>
+            <span className="gf-row" style={{ gap: 6 }}>
+              {leaderboard.length > 0 && (
+                <button
+                  className="gf-btn gf-btn-sm danger"
+                  onClick={() => {
+                    if (!window.confirm('Clear all saved arena benchmark results?')) return;
+                    void invoke('arena_clear')
+                      .then(() => setLeaderboard([]))
+                      .then(() => onToast('Leaderboard cleared'));
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+              <button className="gf-icon-btn" onClick={() => setShowLeaderboard(false)}>✕</button>
+            </span>
+          </div>
+          {leaderboard.length === 0 ? (
+            <span className="gf-muted">No matches recorded yet — run a debate and declare a winner!</span>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: '2fr 70px 70px 80px 80px', gap: 6 }}>
+              <span className="gf-muted">Model</span>
+              <span className="gf-muted">Wins</span>
+              <span className="gf-muted">Matches</span>
+              <span className="gf-muted">Win %</span>
+              <span className="gf-muted">Blind wins</span>
+              {leaderboard.map((row) => (
+                <React.Fragment key={`${row.provider_id}:${row.model_id}`}>
+                  <span>{row.model_id}</span>
+                  <span>{row.wins}</span>
+                  <span>{row.matches}</span>
+                  <span>{row.win_rate.toFixed(1)}%</span>
+                  <span>{row.blind_wins}</span>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <ParticipantBar
         participants={participants}
         onChange={patchParticipant}
@@ -769,6 +911,7 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
       <div className={`gf-model-grid cols-${participants.length} gf-conf-grid`}>
         {participants.map((p, s) => {
           const pane = panes[s] ?? blankPane();
+          const maskedTitle = blindMode && winner === null ? `Model ${String.fromCharCode(65 + s)}` : p.modelName || `Model ${s + 1}`;
           return (
             <div className="gf-pane" key={s}>
               <div className="gf-pane-header">
@@ -777,7 +920,7 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
                     className={`gf-status-dot ${pane.status}`}
                     title={`Status: ${pane.status}`}
                   />
-                  <span className="gf-pane-title">{p.modelName || `Model ${s + 1}`}</span>
+                  <span className="gf-pane-title">{maskedTitle}</span>
                 </span>
                 <span className="gf-row" style={{ gap: 6 }}>
                   {winner === s + 1 && <span className="gf-role-badge gf-winner-badge">winner</span>}
@@ -786,7 +929,12 @@ export function ConferenceRoom({ onToast }: { onToast: (t: string) => void }): R
               </div>
               <div className="gf-pane-msgs">
                 {pane.messages.map((m) => (
-                  <MessageView key={m.id} message={m} onToast={onToast} assistantVariant={variantFor(m)} />
+                  <MessageView
+                    key={m.id}
+                    message={blindMode && winner === null && m.role === 'assistant' ? { ...m, modelName: maskedTitle } : m}
+                    onToast={onToast}
+                    assistantVariant={variantFor(m)}
+                  />
                 ))}
                 {pane.streamText && (
                   <div className="gf-bubble gf-streaming">

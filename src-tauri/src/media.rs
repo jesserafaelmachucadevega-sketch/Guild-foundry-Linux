@@ -97,34 +97,13 @@ mod openrouter_image_tests {
         assert!(openrouter_image_error(401, "").contains("rejected the key"));
         assert!(openrouter_image_error(402, "").contains("$1 minimum"));
         assert!(openrouter_image_error(429, "").contains("rate-limited"));
-        assert!(openrouter_image_error(500, "boom").contains("HTTP") == false);
+        assert!(!openrouter_image_error(500, "boom").contains("HTTP"));
         assert!(openrouter_image_error(500, "boom").contains("500"));
         assert!(openrouter_image_error(500, "boom").contains("boom"));
     }
 }
 
-/// fal.run model ids we officially support in the UI picker.
-pub const KNOWN_MODELS: &[(&str, &str)] = &[
-    ("fal-ai/flux-2-dev", "~$0.025/image — best quality per dollar"),
-    ("fal-ai/flux-2-pro", "~$0.05/image — highest quality"),
-    ("fal-ai/stable-diffusion-xl", "~$0.003/image — cheapest drafts"),
-];
-
-/// fal.ai video endpoint ids for the UI picker.
-pub const KNOWN_VIDEO_MODELS: &[(&str, &str)] = &[
-    ("fal-ai/wan/v2.7/text-to-video", "~$0.05/sec — budget, fast"),
-    ("fal-ai/veo3.1", "premium — native audio, top quality"),
-    ("fal-ai/kling-video/v3/pro/text-to-video", "premium — native audio, camera control"),
-];
-
 pub const DEFAULT_STT_MODEL: &str = "fal-ai/whisper";
-/// Kokoro — natural human-sounding TTS (no robotic browser voice).
-/// Per-language endpoints; ES/FR take `prompt` instead of `text`.
-pub const TTS_ENDPOINTS: &[(&str, &str)] = &[
-    ("en", "fal-ai/kokoro/american-english"),
-    ("es", "fal-ai/kokoro/spanish"),
-    ("fr", "fal-ai/kokoro/french"),
-];
 
 fn tts_endpoint_for(language: &str, voice: Option<&str>) -> (&'static str, &'static str) {
     match language {
@@ -302,8 +281,8 @@ pub fn transcribe(
     })
 }
 
-/// Text-to-speech via Fal Kokoro. Language-aware: en/es/fr route to the
-/// matching endpoint (more languages are one line in TTS_ENDPOINTS).
+/// Text-to-speech via Fal Kokoro. Language-aware: en/es/fr route to
+/// matching endpoints.
 /// Returns the saved local MP3 path; the harness plays it.
 pub fn speak(
     app: &tauri::AppHandle,

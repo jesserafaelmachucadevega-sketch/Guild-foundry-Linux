@@ -322,6 +322,7 @@ pub fn read(app: &tauri::AppHandle, uid: u32, folder: Option<&str>) -> Result<Va
 }
 
 /// email.send — SMTP send with text/html bodies and optional attachments.
+#[allow(clippy::too_many_arguments)]
 pub fn send(
     app: &tauri::AppHandle,
     to: Vec<String>,

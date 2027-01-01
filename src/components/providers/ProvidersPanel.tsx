@@ -7,6 +7,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import './providers.css';
 import { isDesktop, DesktopCapabilityRequired } from '../../lib/api';
+import { useUiMode } from '../../lib/uiMode';
 import {
   getProviders,
   handshakeProvider,
@@ -99,6 +100,7 @@ function formFromSaved(p: ProviderSummary): FormState {
 }
 
 export function ProvidersPanel({ onToast }: Props): React.ReactElement {
+  const [uiMode] = useUiMode();
   const desktop = isDesktop();
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -352,20 +354,49 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
   const activeTemplateHelp = selectedTemplate?.help
     ?? PROVIDER_TEMPLATES.find((tpl) => tpl.name === form?.name)?.help;
 
+  const popularTemplates = useMemo(
+    () =>
+      PROVIDER_TEMPLATES.filter((t) =>
+        ['openai', 'anthropic', 'google', 'openrouter', 'deepseek', 'groq', 'ollama'].includes(t.id),
+      ),
+    [],
+  );
+
   return (
     <div className="gf-providers">
       <div className="gf-providers-head">
-        <h2>Providers</h2>
-        <button className="gf-btn primary" onClick={() => openForm()}>
-          Add Provider
+        <div>
+          <h2 style={{ margin: 0 }}>Cloud AI &amp; Endpoints</h2>
+          <p className="gf-muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+            Pick a provider below, paste your API key, and click Save &amp; Connect.
+          </p>
+        </div>
+        <button className="gf-btn" onClick={() => openForm()}>
+          + Custom Endpoint
         </button>
+      </div>
+
+      {/* Quick 1-click cards for the most popular AI providers */}
+      <div className="gf-row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+        {popularTemplates.map((tpl) => {
+          const active = selected === tpl.name || form?.name === tpl.name;
+          return (
+            <button
+              key={tpl.id}
+              className={`gf-btn gf-btn-sm${active ? ' primary' : ''}`}
+              onClick={() => handleSelect(tpl.name)}
+            >
+              {tpl.name}
+            </button>
+          );
+        })}
       </div>
 
       {/* ---- Quick-connect dropdown: saved + presets + Add New last ---- */}
       <div className="gf-provider-form" style={{ maxWidth: 640 }}>
-        <h3>Provider connection</h3>
+        <h3>{form ? `Connect ${form.name || 'Provider'}` : 'Choose a provider'}</h3>
         <div>
-          <label className="gf-label" htmlFor="pf-provider-select">Provider</label>
+          <label className="gf-label" htmlFor="pf-provider-select">All providers &amp; saved keys</label>
           <select
             id="pf-provider-select"
             className="gf-select"
@@ -382,79 +413,19 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
                 ))}
               </optgroup>
             )}
-            <optgroup label="Presets (pre-filled V1 endpoint)">
+            <optgroup label="Presets (pre-filled endpoint)">
               {PROVIDER_TEMPLATES.map((tpl) => (
                 <option key={tpl.id} value={tpl.name}>
                   {tpl.name}
                 </option>
               ))}
             </optgroup>
-            <option value={ADD_NEW_VALUE}>Add New…</option>
+            <option value={ADD_NEW_VALUE}>Custom endpoint…</option>
           </select>
         </div>
 
         {form && (
           <>
-            <div>
-              <label className="gf-label" htmlFor="pf-name">Provider name</label>
-              <input
-                id="pf-name"
-                className="gf-input"
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="My model service"
-              />
-            </div>
-            <div className="gf-form-row">
-              <div>
-                <label className="gf-label" htmlFor="pf-kind">Kind</label>
-                <select
-                  id="pf-kind"
-                  className="gf-select"
-                  value={form.kind}
-                  onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
-                >
-                  {KINDS.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {!isCliKind && (
-                <div>
-                  <label className="gf-label" htmlFor="pf-models-path">Models path</label>
-                  <input
-                    id="pf-models-path"
-                    className="gf-input"
-                    value={form.models_path}
-                    onChange={(e) => setForm({ ...form, models_path: e.target.value })}
-                    placeholder={form ? MODELS_PATH_HINT[form.kind] : '/models'}
-                  />
-                </div>
-              )}
-            </div>
-            {isCliKind ? (
-              <div className="gf-keyring-note gf-note-warn">{CLI_WARNING}</div>
-            ) : (
-              <div>
-                <label className="gf-label" htmlFor="pf-base">V1 endpoint URL (base URL)</label>
-                <input
-                  id="pf-base"
-                  className="gf-input"
-                  value={form.base_url}
-                  onChange={(e) => setForm({ ...form, base_url: e.target.value })}
-                  placeholder={kindMeta?.baseHint ?? 'https://'}
-                  inputMode="url"
-                  autoComplete="off"
-                />
-                {handshakePreview && (
-                  <div className="gf-form-hint" style={{ marginTop: 4 }}>
-                    Handshake URL: <span style={{ fontFamily: 'var(--gf-mono)' }}>{handshakePreview}</span>
-                  </div>
-                )}
-              </div>
-            )}
             {(!kindMeta || kindMeta.needsKey) && (
               <div>
                 <label className="gf-label" htmlFor="pf-key">API key</label>
@@ -468,15 +439,85 @@ export function ProvidersPanel({ onToast }: Props): React.ReactElement {
                   placeholder={
                     selectedTemplate?.keyPlaceholder
                     ?? (form.id || editingSavedId
-                      ? 'Leave blank to keep the stored key — or paste a new key to rotate it'
-                      : 'Stored in the system keyring — never shown again')
+                      ? 'Leave blank to keep stored key — or paste a new key to replace it'
+                      : 'Paste your API key (saved safely in your OS keyring)')
                   }
                 />
                 {(form.id || editingSavedId) && selectedSaved?.has_key && !form.api_key && (
-                  <div className="gf-form-hint">A key is already stored in the keyring — just hit Connect.</div>
+                  <div className="gf-form-hint">Key already saved in keyring — just click Connect.</div>
                 )}
               </div>
             )}
+
+            {isCliKind && (
+              <div className="gf-keyring-note gf-note-warn">{CLI_WARNING}</div>
+            )}
+
+            <details open={uiMode === 'pro' || selected === ADD_NEW_VALUE || editingSavedId !== null}>
+              <summary className="gf-muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+                Advanced endpoint settings ({form.name || 'Custom'} · {kindLabel(form.kind)})
+              </summary>
+              <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div>
+                  <label className="gf-label" htmlFor="pf-name">Provider name</label>
+                  <input
+                    id="pf-name"
+                    className="gf-input"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="My model service"
+                  />
+                </div>
+                <div className="gf-form-row">
+                  <div>
+                    <label className="gf-label" htmlFor="pf-kind">Kind</label>
+                    <select
+                      id="pf-kind"
+                      className="gf-select"
+                      value={form.kind}
+                      onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
+                    >
+                      {KINDS.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {!isCliKind && (
+                    <div>
+                      <label className="gf-label" htmlFor="pf-models-path">Models path</label>
+                      <input
+                        id="pf-models-path"
+                        className="gf-input"
+                        value={form.models_path}
+                        onChange={(e) => setForm({ ...form, models_path: e.target.value })}
+                        placeholder={form ? MODELS_PATH_HINT[form.kind] : '/models'}
+                      />
+                    </div>
+                  )}
+                </div>
+                {!isCliKind && (
+                  <div>
+                    <label className="gf-label" htmlFor="pf-base">Endpoint URL</label>
+                    <input
+                      id="pf-base"
+                      className="gf-input"
+                      value={form.base_url}
+                      onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+                      placeholder={kindMeta?.baseHint ?? 'https://'}
+                      inputMode="url"
+                      autoComplete="off"
+                    />
+                    {handshakePreview && (
+                      <div className="gf-form-hint" style={{ marginTop: 4 }}>
+                        Handshake URL: <span style={{ fontFamily: 'var(--gf-mono)' }}>{handshakePreview}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
             {activeTemplateHelp && (
               <div className="gf-keyring-note">{activeTemplateHelp}</div>
             )}

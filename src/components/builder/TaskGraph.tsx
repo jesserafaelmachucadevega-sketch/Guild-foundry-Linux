@@ -15,6 +15,39 @@ function parseDeps(raw: string): string[] {
   }
 }
 
+function parseErrors(raw: string): string[] {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === '[]') return [];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((entry) => {
+          if (typeof entry === 'string') {
+            return entry.replace(/^\[\](?=\[)/, '').trim();
+          }
+          if (entry && typeof entry === 'object') {
+            const rec = entry as Record<string, unknown>;
+            const message =
+              typeof rec.message === 'string'
+                ? rec.message
+                : typeof rec.error === 'string'
+                  ? rec.error
+                  : JSON.stringify(entry);
+            const at = typeof rec.at === 'string' ? `[${rec.at}] ` : '';
+            return `${at}${message}`.trim();
+          }
+          return String(entry).trim();
+        })
+        .filter((line) => line.length > 0);
+    }
+    if (typeof parsed === 'string') return [parsed.replace(/^\[\](?=\[)/, '').trim()].filter(Boolean);
+    return [String(parsed)];
+  } catch {
+    return [trimmed.replace(/^\[\](?=\[)/, '').trim()].filter(Boolean);
+  }
+}
+
 export default function TaskGraph({ runId, refreshKey }: { runId: string; refreshKey: number }) {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -41,6 +74,7 @@ export default function TaskGraph({ runId, refreshKey }: { runId: string; refres
       {tasks.map((t) => {
         const deps = parseDeps(t.dependencies);
         const open = expanded === t.id;
+        const errorLines = open ? parseErrors(t.errors) : [];
         return (
           <div key={t.id} className="bld-task">
             <div className="bld-task-head">
@@ -60,7 +94,11 @@ export default function TaskGraph({ runId, refreshKey }: { runId: string; refres
               <div className="bld-task-meta">
                 <div>id: {t.id}</div>
                 {t.parent_id && <div>parent: {t.parent_id}</div>}
-                {t.errors && t.errors !== '[]' && <div style={{ color: 'var(--gf-danger)', whiteSpace: 'pre-wrap' }}>errors: {t.errors}</div>}
+                {errorLines.length > 0 && (
+                  <div style={{ color: 'var(--gf-danger)', whiteSpace: 'pre-wrap' }}>
+                    errors: {errorLines.join('\n')}
+                  </div>
+                )}
                 {t.outputs && t.outputs !== '{}' && <div>outputs: {t.outputs.slice(0, 500)}</div>}
                 {t.tool_calls && t.tool_calls !== '[]' && <div>tool calls: {t.tool_calls.slice(0, 500)}</div>}
                 {t.artifacts && t.artifacts !== '[]' && <div>artifacts: {t.artifacts.slice(0, 500)}</div>}

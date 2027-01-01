@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ToastMsg, ViewMode } from '../lib/types';
 import { invoke, isDesktop } from '../lib/api';
+import { useUiMode } from '../lib/uiMode';
 
 import builderIcon from '../assets/nav/builder.png';
 import conferenceIcon from '../assets/nav/conference.png';
@@ -20,13 +21,13 @@ export type NavSection =
   | 'models-api'
   | 'settings-system';
 
-export const NAV_ITEMS: { id: NavSection; label: string; fullName: string; detail: string; icon: string; phase: number }[] = [
-  { id: 'agent', label: 'Agent', fullName: 'Personal Agent', detail: 'Daily companion: chat, tasks, mail, reminders, media.', icon: agentIcon, phase: 15 },
-  { id: 'builder', label: 'Builder', fullName: 'App Builder Studio', detail: 'Multi-agent builds: workspace, runs, scheduled, artifacts.', icon: builderIcon, phase: 5 },
-  { id: 'conference', label: 'Conf.', fullName: 'Conference Room', detail: '1–4 models debate, vote, and synthesize answers.', icon: conferenceIcon, phase: 3 },
-  { id: 'projects', label: 'Proj.', fullName: 'Projects IDE', detail: 'Files, editor, terminal, Git, and checkpoints.', icon: projectsIcon, phase: 4 },
-  { id: 'models-api', label: 'Models', fullName: 'Model & API Hub', detail: 'Providers, keyring credentials, catalog, router, aliases.', icon: modelsIcon, phase: 2 },
-  { id: 'settings-system', label: 'System', fullName: 'System & Settings', detail: 'Tools, registry, security, diagnostics, updates, theme.', icon: settingsIcon, phase: 11 },
+export const NAV_ITEMS: { id: NavSection; label: string; fullName: string; detail: string; icon: string }[] = [
+  { id: 'agent', label: 'Chat', fullName: 'Personal Chat', detail: 'Everyday assistant: chat, voice, files, web & tools.', icon: agentIcon },
+  { id: 'builder', label: 'Build', fullName: 'App Builder', detail: 'Describe an app in plain English and let AI build it.', icon: builderIcon },
+  { id: 'conference', label: 'Compare', fullName: 'Compare AI', detail: 'Ask 2–4 models side by side, vote, or run a debate.', icon: conferenceIcon },
+  { id: 'projects', label: 'Code', fullName: 'Code Workspace', detail: 'Project files, code editor, terminal & Git.', icon: projectsIcon },
+  { id: 'models-api', label: 'Models', fullName: 'AI Models', detail: 'Connect cloud API keys or download free offline AI.', icon: modelsIcon },
+  { id: 'settings-system', label: 'Settings', fullName: 'Settings', detail: 'Apps, safety permissions, theme, updates & advanced.', icon: settingsIcon },
 ];
 
 interface Props {
@@ -37,29 +38,25 @@ interface Props {
   toasts: ToastMsg[];
   pushToast: (text: string) => void;
   connectionState: string;
-  onOpenSettings: () => void;
+  onOpenQuickAsk?: () => void;
   children: React.ReactNode;
 }
 
-const VIEW_MODES: { id: ViewMode; label: string }[] = [
-  { id: 'desktop', label: 'Desktop' },
-  { id: 'compact', label: 'Compact Window' },
-  { id: 'pwa', label: 'PWA' },
-];
-
 const PALETTE_COMMANDS: { label: string; target: NavSection }[] = [
-  { label: 'Open Personal Agent', target: 'agent' },
-  { label: 'Open Project', target: 'projects' },
-  { label: 'New Conference', target: 'conference' },
-  { label: 'Connect Provider', target: 'models-api' },
-  { label: 'Run Build', target: 'builder' },
-  { label: 'Open Settings', target: 'settings-system' },
+  { label: 'Personal Chat', target: 'agent' },
+  { label: 'App Builder', target: 'builder' },
+  { label: 'Compare AI Models', target: 'conference' },
+  { label: 'Code Workspace', target: 'projects' },
+  { label: 'AI Models (Cloud & Offline)', target: 'models-api' },
+  { label: 'Settings & Connections', target: 'settings-system' },
 ];
 
 export function AppShell(props: Props): React.ReactElement {
-  const { section, onSection, viewMode, onViewMode, connectionState, onOpenSettings } = props;
+  const { section, onSection, viewMode, onViewMode, connectionState, onOpenQuickAsk } = props;
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [uiMode, setUiMode] = useUiMode();
   const paletteRef = useRef<HTMLDivElement>(null);
+  const desktop = isDesktop();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -109,7 +106,7 @@ export function AppShell(props: Props): React.ReactElement {
             key={item.id}
             className={`gf-nav-btn ${section === item.id ? 'active' : ''}`}
             onClick={() => onSection(item.id)}
-            title={`${item.fullName} — ${item.detail} (Phase ${item.phase})`}
+            title={`${item.fullName} — ${item.detail}`}
             aria-label={item.fullName}
           >
             <span className="gf-nav-glyph"><img src={item.icon} alt="" width={28} height={28} draggable={false} /></span>
@@ -136,34 +133,42 @@ export function AppShell(props: Props): React.ReactElement {
               {connectionState}
             </span>
           </div>
-          <div className="gf-row">
-            <button
-              className="gf-icon-btn"
-              title="System prompts and settings"
-              onClick={onOpenSettings}
-            >
-              Settings
-            </button>
-            <button
-              className="gf-icon-btn"
-              title="Command palette"
-              onClick={() => setPaletteOpen((o) => !o)}
-            >
-              Cmd
-            </button>
-            <div className="gf-view-switcher" role="tablist" aria-label="View mode">
-              {VIEW_MODES.map((m) => (
-                <button
-                  key={m.id}
-                  role="tab"
-                  aria-selected={viewMode === m.id}
-                  className={viewMode === m.id ? 'active' : ''}
-                  onClick={() => void switchView(m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
+          <div className="gf-row" style={{ gap: 6 }}>
+            <div className="gf-view-switcher" role="group" aria-label="Interface mode" title="Simple hides developer clutter; Pro expands advanced controls">
+              <button
+                className={uiMode === 'simple' ? 'active' : ''}
+                onClick={() => setUiMode('simple')}
+              >
+                Simple
+              </button>
+              <button
+                className={uiMode === 'pro' ? 'active' : ''}
+                onClick={() => setUiMode('pro')}
+              >
+                Pro
+              </button>
             </div>
+            {onOpenQuickAsk && (
+              <button
+                className="gf-icon-btn"
+                title="Quick Ask overlay (Ctrl+Shift+Space)"
+                onClick={onOpenQuickAsk}
+              >
+                Quick Ask
+              </button>
+            )}
+            <button
+              className="gf-icon-btn"
+              title={viewMode === 'compact' ? 'Switch back to full desktop window' : 'Switch to compact side-panel window'}
+              onClick={() => void switchView(viewMode === 'compact' ? 'desktop' : 'compact')}
+            >
+              {viewMode === 'compact' ? 'Full Window' : 'Compact'}
+            </button>
+            {!desktop && (
+              <span className="gf-badge idle" title="Running in browser preview mode">
+                Browser Preview
+              </span>
+            )}
           </div>
         </header>
         {paletteOpen && (

@@ -35,7 +35,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
 walkdir = "2"
 notify = "8"
-aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
 pdf-extract = "0.7"

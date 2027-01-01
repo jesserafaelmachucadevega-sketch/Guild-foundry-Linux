@@ -549,7 +549,7 @@ fn resolve_href(acc: &CalendarAccount, event_id: &str) -> Result<String, String>
         base.join(id)
             .map_err(|e| format!("invalid event href: {}", e))?
     } else {
-        if id.split(|c| c == '/' || c == '\\').any(|part| part == "..") {
+        if id.split(['/', '\\']).any(|part| part == "..") {
             return Err("event id must not contain path traversal".to_string());
         }
         let suffix = if id.ends_with(".ics") {

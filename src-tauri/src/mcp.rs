@@ -579,6 +579,8 @@ fn stdio_fingerprint(command: &str, args: &[String], env: &[(String, String)]) -
     s
 }
 
+type StdioCheckoutResult = (StdioSession, String, Option<(Value, String)>);
+
 /// Take a warm session for this server when the command line still matches,
 /// else spawn. Returns (session, fingerprint, handshake-info) — info is
 /// `Some` for pooled children (already initialized). Also reaps sessions idle
@@ -588,7 +590,7 @@ fn stdio_checkout(
     command: &str,
     args: &[String],
     env: &[(String, String)],
-) -> Result<(StdioSession, String, Option<(Value, String)>), String> {
+) -> Result<StdioCheckoutResult, String> {
     let fingerprint = stdio_fingerprint(command, args, env);
     {
         let mut pool = stdio_pool().lock().map_err(|e| e.to_string())?;
@@ -1085,7 +1087,6 @@ fn oauth_access_token(server_id: &str) -> Option<String> {
 /// server stores a refresh token. A failed refresh surfaces honestly instead
 /// of sending a known-expired bearer.
 async fn build_mcp_client(
-    app: &tauri::AppHandle,
     row: &ServerRow,
     meta: &ServerMeta,
 ) -> Result<McpClient, String> {
@@ -1679,12 +1680,11 @@ fn enabled_map(conn: &Connection) -> HashMap<String, bool> {
 }
 
 async fn discover_tools(
-    app: &tauri::AppHandle,
     row: &ServerRow,
     meta: &ServerMeta,
 ) -> Result<(Vec<McpToolInfo>, Value, String, u64), String> {
     let started = Instant::now();
-    let mut client = build_mcp_client(app, row, meta).await?;
+    let mut client = build_mcp_client(row, meta).await?;
     let (server_info, protocol) = match client.handshake_info() {
         Some(info) => info,
         None => client.handshake().await?,
@@ -1724,7 +1724,7 @@ async fn discover_tools(
 pub async fn mcp_connect(app: tauri::AppHandle, server_id: String) -> Result<McpConnectResult, String> {
     let (row, meta) = load_server(&app, &server_id)?;
     let started = Instant::now();
-    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    let mut client = build_mcp_client(&row, &meta).await?;
     let protocol = match client.handshake_info() {
         Some((_info, protocol)) => protocol,
         None => client.handshake().await?.1,
@@ -1744,7 +1744,7 @@ pub async fn mcp_server_test(app: tauri::AppHandle, server_id: String) -> Result
     let (row, meta) = load_server(&app, &server_id)?;
     let started = Instant::now();
     let outcome: Result<(usize, String), String> = async {
-        let (tools, _info, protocol, _lat) = discover_tools(&app, &row, &meta).await?;
+        let (tools, _info, protocol, _lat) = discover_tools(&row, &meta).await?;
         Ok((tools.len(), protocol))
     }
     .await;
@@ -1772,7 +1772,7 @@ pub async fn mcp_server_test(app: tauri::AppHandle, server_id: String) -> Result
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_tools(app: tauri::AppHandle, server_id: String) -> Result<Vec<McpToolInfo>, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let (mut tools, _info, _protocol, _lat) = discover_tools(&app, &row, &meta).await?;
+    let (mut tools, _info, _protocol, _lat) = discover_tools(&row, &meta).await?;
     let conn = open_db(&app)?;
     let emap = enabled_map(&conn);
     for t in tools.iter_mut() {
@@ -1787,7 +1787,7 @@ pub async fn mcp_list_tools(app: tauri::AppHandle, server_id: String) -> Result<
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_resources(app: tauri::AppHandle, server_id: String) -> Result<Value, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    let mut client = build_mcp_client(&row, &meta).await?;
     if client.handshake_info().is_none() {
         let _ = client.handshake().await?;
     }
@@ -1800,7 +1800,7 @@ pub async fn mcp_list_resources(app: tauri::AppHandle, server_id: String) -> Res
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mcp_list_prompts(app: tauri::AppHandle, server_id: String) -> Result<Value, String> {
     let (row, meta) = load_server(&app, &server_id)?;
-    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    let mut client = build_mcp_client(&row, &meta).await?;
     if client.handshake_info().is_none() {
         let _ = client.handshake().await?;
     }
@@ -1977,7 +1977,7 @@ pub async fn mcp_call_tool(
     //    returned in the result payload so the caller can record it.)
     let args: Value = serde_json::from_str(&args_json)
         .map_err(|e| format!("args_json is not valid JSON: {}", e))?;
-    let mut client = build_mcp_client(&app, &row, &meta).await?;
+    let mut client = build_mcp_client(&row, &meta).await?;
     if client.handshake_info().is_none() {
         let _ = client.handshake().await?;
     }
@@ -2442,7 +2442,7 @@ pub enum GrantDuration {
 }
 
 impl GrantDuration {
-    fn to_duration(&self) -> Option<chrono::Duration> {
+    fn to_duration(self) -> Option<chrono::Duration> {
         match self {
             GrantDuration::Once => None, // stored once=true in metadata; consumed by its first use
             GrantDuration::Hour => Some(chrono::Duration::hours(1)),

@@ -19,9 +19,6 @@
 // Resource limits are applied at exec time via pre_exec: no core dumps, a
 // 1 GiB single-file write cap, and a CPU ceiling just above the wall timeout.
 // See apply_resource_limits().
-//
-// NOT VERIFIED: this file has not been compiled (no Rust toolchain in this
-// build environment).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};

@@ -47,12 +47,9 @@ fn whisper_model_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 fn helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    for cand in [dir.join("whisper-helper"), dir.join("bin").join("whisper-helper")] {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    [dir.join("whisper-helper"), dir.join("bin").join("whisper-helper")]
+        .into_iter()
+        .find(|cand| cand.is_file())
 }
 
 fn transcribe(app: &tauri::AppHandle, samples: &[f32]) -> Result<String, String> {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useEffect, useState } from 'react';
 import { invoke, isDesktop } from '../../lib/api';
+import { pickFile } from '../../lib/dialog';
+import { useUiMode } from '../../lib/uiMode';
 import './memory.css';
 
 // Phase 10 — MemoryPanel: model-isolated memory with composite-key display.
@@ -66,6 +68,7 @@ function errText(e: unknown): string {
 }
 
 export function MemoryPanel(): React.ReactElement {
+  const [uiMode] = useUiMode();
   const [scope, setScope] = useState<string>('project');
   const [providerId, setProviderId] = useState('local');
   const [modelName, setModelName] = useState('');
@@ -261,43 +264,10 @@ export function MemoryPanel(): React.ReactElement {
         <span className={`gf-badge${sem?.enabled ? ' ok' : ''}`} title={sem?.note}>
           {sem
             ? sem.enabled
-              ? `semantic on — ${sem.embedded}/${sem.total} indexed`
-              : 'keyword search — add an offline embedding model for semantic'
-            : 'checking semantic status…'}
+              ? `Semantic search on · ${sem.embedded}/${sem.total}`
+              : 'Keyword search active'
+            : 'Checking…'}
         </span>
-      </div>
-
-      <div className="mem-tabs">
-        {SCOPES.map((s) => (
-          <button
-            key={s}
-            className={`gf-btn${scope === s ? ' primary' : ''}`}
-            onClick={() => setScope(s)}
-          >
-            {s}
-          </button>
-        ))}
-      </div>
-
-      <div className="mem-grid">
-        <label>Provider <input className="gf-input" value={providerId} onChange={(e) => setProviderId(e.target.value)} /></label>
-        <label>Model <input className="gf-input" value={modelName} onChange={(e) => setModelName(e.target.value)} placeholder="model name" /></label>
-        <label>Version <input className="gf-input" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="optional" /></label>
-        <label>Key <input className="gf-input" value={key} onChange={(e) => setKey(e.target.value)} placeholder="memory key" /></label>
-        <label className="mem-span2">Content
-          <textarea className="gf-textarea" value={content} onChange={(e) => setContent(e.target.value)} rows={3} placeholder="memory content" />
-        </label>
-        <label>Claim type
-          <select className="gf-select" value={claimType} onChange={(e) => setClaimType(e.target.value)}>
-            {CLAIM_TYPES.map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
-        </label>
-      </div>
-
-      <div className="mem-actions">
-        <button className="gf-btn primary" disabled={busy || !key} onClick={() => void put()}>Store</button>
-        <button className="gf-btn" disabled={busy || !key} onClick={() => void get()}>Load</button>
-        <button className="gf-btn danger" disabled={busy} onClick={() => void consolidate()}>Consolidate now</button>
       </div>
 
       <div className="mem-search">
@@ -308,21 +278,78 @@ export function MemoryPanel(): React.ReactElement {
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !busy && query.trim().length >= 2) void search();
           }}
-          placeholder="search within this isolation domain…"
+          placeholder="Search what your AI remembers…"
         />
-        <button className="gf-btn" disabled={busy || query.trim().length < 2} onClick={() => void search()}>Search</button>
+        <button className="gf-btn primary" disabled={busy || query.trim().length < 2} onClick={() => void search()}>
+          Search
+        </button>
       </div>
 
-      <div className="mem-search">
-        <input
-          className="gf-input"
-          value={embedPath}
-          onChange={(e) => setEmbedPath(e.target.value)}
-          placeholder="offline embedding model path (…/bge-small-en-v1.5-q8_0.gguf)"
-        />
-        <button className="gf-btn" disabled={busy} onClick={() => void saveEmbedModel()}>Use model</button>
-        <button className="gf-btn" disabled={busy || !sem?.enabled} onClick={() => void reindex()}>Reindex</button>
+      <div className="mem-grid">
+        <label className="mem-span2">
+          Title / topic
+          <input className="gf-input" value={key} onChange={(e) => setKey(e.target.value)} placeholder="e.g. My preferred tone, project deadline, favorite tools" />
+        </label>
+        <label className="mem-span2">
+          What should the AI remember?
+          <textarea className="gf-textarea" value={content} onChange={(e) => setContent(e.target.value)} rows={3} placeholder="Write a plain-English note…" />
+        </label>
       </div>
+
+      <div className="mem-actions">
+        <button className="gf-btn primary" disabled={busy || !key} onClick={() => void put()}>Save memory</button>
+        <button className="gf-btn" disabled={busy || !key} onClick={() => void get()}>Load by title</button>
+        <button className="gf-btn" disabled={busy} onClick={() => void consolidate()}>Clean up duplicates</button>
+      </div>
+
+      <details open={uiMode === 'pro'} style={{ marginTop: 8 }}>
+        <summary className="gf-muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+          Advanced isolation &amp; semantic indexing ({scope} · {providerId})
+        </summary>
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="mem-tabs">
+            {SCOPES.map((s) => (
+              <button
+                key={s}
+                className={`gf-btn gf-btn-sm${scope === s ? ' primary' : ''}`}
+                onClick={() => setScope(s)}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+          <div className="mem-grid">
+            <label>Provider <input className="gf-input" value={providerId} onChange={(e) => setProviderId(e.target.value)} /></label>
+            <label>Model <input className="gf-input" value={modelName} onChange={(e) => setModelName(e.target.value)} placeholder="model name" /></label>
+            <label>Version <input className="gf-input" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="optional" /></label>
+            <label>Claim type
+              <select className="gf-select" value={claimType} onChange={(e) => setClaimType(e.target.value)}>
+                {CLAIM_TYPES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="mem-search">
+            <input
+              className="gf-input"
+              value={embedPath}
+              onChange={(e) => setEmbedPath(e.target.value)}
+              placeholder="Offline embedding .gguf path (optional)"
+            />
+            <button
+              className="gf-btn gf-btn-sm"
+              disabled={busy}
+              onClick={async () => {
+                const f = await pickFile('Pick embedding GGUF model', ['gguf']);
+                if (f) setEmbedPath(f);
+              }}
+            >
+              Browse…
+            </button>
+            <button className="gf-btn gf-btn-sm" disabled={busy} onClick={() => void saveEmbedModel()}>Use model</button>
+            <button className="gf-btn gf-btn-sm" disabled={busy || !sem?.enabled} onClick={() => void reindex()}>Reindex</button>
+          </div>
+        </div>
+      </details>
 
       {status && <div className="mem-status">{status}</div>}
 

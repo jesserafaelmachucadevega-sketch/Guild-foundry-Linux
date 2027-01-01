@@ -341,7 +341,6 @@ fn decode_ddg_href(href: &str) -> String {
 }
 
 fn percent_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
     let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
     let raw = s.as_bytes();
     let mut i = 0;

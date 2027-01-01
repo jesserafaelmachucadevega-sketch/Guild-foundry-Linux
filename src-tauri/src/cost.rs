@@ -71,7 +71,7 @@ pub fn record(app: &tauri::AppHandle, provider_id: &str, model: &str, prompt: u6
 /// Record a flat per-call cost that is not token-based (e.g. an OpenRouter
 /// image, whose API reports the exact price in dollars).
 pub fn record_cost(app: &tauri::AppHandle, provider_id: &str, model: &str, usd: f64) {
-    if !(usd > 0.0) {
+    if usd.is_nan() || usd <= 0.0 {
         return;
     }
     if let Ok(conn) = open_conn(app) {

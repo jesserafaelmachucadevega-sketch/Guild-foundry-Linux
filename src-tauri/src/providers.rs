@@ -258,7 +258,6 @@ fn emit_chunk(app: &tauri::AppHandle, p: &ChunkPayload) {
 
 struct ProviderCfg {
     id: String,
-    name: String,
     kind: String,
     base_url: String,
     models_path: String,
@@ -381,15 +380,14 @@ fn ensure_provider_columns(conn: &Connection) -> rusqlite::Result<()> {
 fn load_provider(app: &tauri::AppHandle, id: &str) -> Result<ProviderCfg, String> {
     let conn = open_db(app)?;
     conn.query_row(
-        "SELECT id, name, kind, base_url, COALESCE(models_path,'') FROM providers WHERE id = ?1",
+        "SELECT id, kind, base_url, COALESCE(models_path,'') FROM providers WHERE id = ?1",
         params![id],
         |row| {
             Ok(ProviderCfg {
                 id: row.get(0)?,
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                base_url: row.get(3)?,
-                models_path: row.get(4)?,
+                kind: row.get(1)?,
+                base_url: row.get(2)?,
+                models_path: row.get(3)?,
             })
         },
     )
@@ -2698,7 +2696,6 @@ fn get_setting<T: serde::de::DeserializeOwned>(app: &tauri::AppHandle, key: &str
 }
 
 struct Candidate {
-    row_id: String,
     model_id: String,
     name: String,
     provider_id: String,
@@ -2778,7 +2775,6 @@ pub fn provider_router_suggest(
             serde_json::from_str(&caps).unwrap_or(serde_json::json!({}));
         let flag = |k: &str| caps_v.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         cands.push(Candidate {
-            row_id,
             model_id,
             name,
             provider_id,

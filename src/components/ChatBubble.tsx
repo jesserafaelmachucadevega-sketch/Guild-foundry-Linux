@@ -17,29 +17,49 @@ interface Props {
   statusSlot?: React.ReactNode;
   /** Assistant bubble color: blue for cloud models, green for local ones. */
   assistantVariant?: 'cloud' | 'local';
+  /** Opens a live preview pane for HTML/SVG/Mermaid artifacts. */
+  onPreviewArtifact?: (artifact: { lang: string; code: string; title?: string }) => void;
 }
 
 const EMOJI_REACTIONS = ['😊','😂','❓','❗','🤯','😛'];
+const PREVIEWABLE_LANGS = new Set(['html', 'htm', 'svg', 'mermaid']);
 
-function renderText(content: string, onCopyCode: (code: string) => void): React.ReactNode {
+function renderText(
+  content: string,
+  onCopyCode: (code: string) => void,
+  onPreviewArtifact?: (artifact: { lang: string; code: string; title?: string }) => void,
+): React.ReactNode {
   const parts = content.split(/(```[\s\S]*?```)/g);
   return parts.map((part, i) => {
     if (part.startsWith('```')) {
       const firstNl = part.indexOf('\n');
       const lang = firstNl > 3 ? part.slice(3, firstNl).trim() : '';
       const code = (firstNl > 0 ? part.slice(firstNl + 1) : part.slice(3)).replace(/```$/, '');
+      const canPreview = Boolean(onPreviewArtifact && PREVIEWABLE_LANGS.has(lang.toLowerCase()));
       return (
         <div key={i} className="gf-code-block" style={{ position: 'relative', margin: '6px 0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, opacity: 0.75, padding: '2px 8px', borderBottom: '1px solid var(--gf-border)' }}>
             <span>{lang || 'code'}</span>
-            <button
-              className="gf-icon-btn"
-              style={{ fontSize: 11, padding: '1px 6px' }}
-              onClick={() => onCopyCode(code)}
-              title="Copy code block"
-            >
-              Copy
-            </button>
+            <span className="gf-row" style={{ gap: 4 }}>
+              {canPreview && onPreviewArtifact && (
+                <button
+                  className="gf-icon-btn"
+                  style={{ fontSize: 11, padding: '1px 6px' }}
+                  onClick={() => onPreviewArtifact({ lang: lang.toLowerCase(), code })}
+                  title="Open live sandboxed preview"
+                >
+                  Preview
+                </button>
+              )}
+              <button
+                className="gf-icon-btn"
+                style={{ fontSize: 11, padding: '1px 6px' }}
+                onClick={() => onCopyCode(code)}
+                title="Copy code block"
+              >
+                Copy
+              </button>
+            </span>
           </div>
           <pre style={{ margin: 0 }}>{code}</pre>
         </div>
@@ -49,7 +69,7 @@ function renderText(content: string, onCopyCode: (code: string) => void): React.
   });
 }
 
-export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReaction, reactions, onArtifactSubmit, statusSlot, assistantVariant }: Props): React.ReactElement {
+export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReaction, reactions, onArtifactSubmit, statusSlot, assistantVariant, onPreviewArtifact }: Props): React.ReactElement {
   const [showEmojis, setShowEmojis] = useState(false);
   const emojiRef = useRef<HTMLSpanElement>(null);
   const isUser = message.role === 'user';
@@ -142,7 +162,7 @@ export function ChatBubble({ message, onToast, onBranch, onReply, onEmojiReactio
             </div>
           </details>
         )}
-        {renderText(displayContent, copyCode)}
+        {renderText(displayContent, copyCode, onPreviewArtifact)}
         {(message.artifacts ?? []).map((a: Artifact, i: number) => (
           <ArtifactRenderer
             key={i}
